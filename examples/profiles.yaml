@@ -1,0 +1,38 @@
+version: 1
+profiles:
+  sync-60:
+    extends: series-s
+    env:
+      WINMAC_FRAME_RATE: "60"
+      WINMAC_METAL_DISPLAY_SYNC: "1"
+      WINMAC_OUTPUT: "1920x1080"
+      WINMAC_RENDER_SIZE: "1280x720"
+      WINMAC_UPSCALER: metalfx
+      WINMAC_UPSCALER_MODE: quality
+      RAYS: "1"
+    fg: false
+
+experiments:
+  - id: explicit-flags
+    profile: explicit
+    baseline: {revision: main}
+    candidate:
+      revision: main
+      env: {WINMAC_METAL_FAST_SLOTS: "1"}
+    limitations: Confirm the flag differs from the chosen revision and verify its activation.
+
+  - id: series-s-control
+    profile: series-s
+    baseline: {revision: main}
+    candidate: {revision: main}
+
+  - id: sync-comparison
+    profile: sync-60
+    # Optional expected drawable, independent of game output.
+    # drawable: 2560x1440
+    threshold_percent: 5
+    baseline: {revision: main}
+    candidate:
+      revision: main
+      env: {WINMAC_METAL_DISPLAY_SYNC: "0"}
+    notes: Illustrative user screening cutoff. Check presentation separately.

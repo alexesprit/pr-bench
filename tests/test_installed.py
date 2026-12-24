@@ -1,0 +1,521 @@
+"""Drive an installed console script in a synthetic HOME from two unrelated folders."""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from prbench.paths import DATABASE
+from prbench.revisions import git, out
+
+TESTS = Path(__file__).resolve().parent
+CLI = os.environ.get("TEST_PR_BENCH_CLI", str(Path(sys.executable).with_name("winmac-pr-bench")))
+
+# Only this test process gets the fixture hook. Child tools use their own
+# sanitized environment and the fake home has no live launcher or game.
+CONTROLS = """
+import contextlib
+from pathlib import Path
+from prbench import cli, execute, gpu, live, seeds, shared
+
+# Live boundaries use synthetic OS state. Builds and the runner still spawn
+# child processes using their ordinary argv, worktrees and sanitized env.
+live.idle = execute.idle = cli.idle = gpu.idle = lambda *args: {
+    "wine_idle": True, "processes_clear": True, "agx_bytes": 0
+}
+live.power = lambda: "AC"
+live.thermal = lambda: 0
+live.time.sleep = lambda seconds: None
+execute.session = lambda live: contextlib.nullcontext()
+gpu.kernel = lambda *args: dict(count=0, probe_visible=True)
+gpu.probe = lambda live, arm, root, event: event.update(token="fixture", readback=True)
+
+if (Path.home() / "exercise-shared").exists():
+    seeds.capacity = lambda: False
+    shared.build_key = lambda e, arm: shared.key(shared.build_contract(e, arm) | {"fixture_tools": "v1"})
+    original = live.Live.launch
+
+    def launch(self, e, arm, record, build):
+        trigger = Path.home() / "interrupt-once"
+        if e["id"] == "second" and record["label"] == "B-prep1" and trigger.exists():
+            trigger.unlink()
+            raise KeyboardInterrupt
+        return original(self, e, arm, record, build)
+
+    live.Live.launch = launch
+"""
+
+BRIDGE = """#!/bin/sh
+set -eu
+test "$(git rev-parse --show-toplevel)" = "$PWD"
+test -f fixture
+for f in x86_64-windows/winmac_metal.dll x86_64-unix/winmac_metal.so \
+    arm64-unix/winmac_metal.dylib gpu-family; do
+    mkdir -p "$1/$(dirname "$f")"
+    echo fixture > "$1/$f"
+done
+"""
+
+BUILD = """#!/bin/sh
+set -eu
+[ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
+test "$1" = "--version"
+exe="target/x86_64-pc-windows-gnullvm/release/winmac.exe"
+mkdir -p "$(dirname "$exe")"
+echo fixture > "$exe"
+"""
+
+RUNNER = """
+from pathlib import Path
+from types import SimpleNamespace
+import os, subprocess, sys, tomllib
+
+def resolve_track_path(spec, tracks):
+    return tracks / "downtown.toml" if spec == "downtown" else tracks / spec
+
+def load_track(path, tracks):
+    return [SimpleNamespace(env={{}}, **tomllib.loads(path.read_text()))]
+
+if __name__ == "__main__":
+    sys.path.insert(0, {tests!r})
+    from test_bench import fake_runner
+    args = sys.argv[1:]
+    def opt(name):
+        return args[args.index("--" + name) + 1]
+    assert Path.cwd() == Path(opt("repo"))
+    assert Path(opt("game")).is_file()
+    assert Path(opt("tracks-dir")).is_dir()
+    dest = Path(opt("out-dir"))
+    mode = "cpu" if dest.parent.parent.name == "crash" and dest.name.startswith("B1") else "ok"
+    if (Path.home() / "force-cold").exists() and dest.parent.parent.name == "second" and dest.name == "A1":
+        mode = "cold"
+    if (Path.home() / "gpu-reset").exists() and dest.name == "B2":
+        mode = "reset"
+    jobs = None
+    if opt("prewarm") == "always":
+        jobs = {{}}
+        for phase in ("only", "recent", "0"):
+            data = subprocess.check_output(["bash", "fixture"], env=dict(os.environ, WINMAC_PREWARM=phase), text=True)
+            assert int(data) == 1
+            if phase != "0":
+                jobs[phase] = int(data)
+    else:
+        assert "BASH_ENV" not in os.environ
+    sys.exit(fake_runner(args, {{}}, dest, mode, jobs))
+"""
+
+
+class Installed(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = base / "synthetic home"
+        title = self.home / "title data/7952987A"
+        title.mkdir(parents=True)
+        (title / "settings.ini").write_text("[picture]\nframe_rate = 30\npresent_filter = linear\n")
+        self.data = base / "application data"
+        self.outside = base / "unrelated"
+        self.outside.mkdir()
+        self.other = base / "elsewhere"
+        self.other.mkdir()
+        controls = base / "controls"
+        controls.mkdir()
+        (controls / "sitecustomize.py").write_text(CONTROLS)
+        tools = base / "fixture tools"
+        tools.mkdir()
+        brew = base / "toolchain"
+        for name in ("mingw-w64/toolchain-x86_64", "llvm/bin", "lld/bin"):
+            (brew / "opt" / name).mkdir(parents=True)
+        (brew / "opt/llvm/bin/clang").touch()
+        (brew / "opt/lld/bin/ld.lld").touch()
+        for name, body in {
+            "brew": f'printf "%s\\n" "{brew}"',
+            "file": 'case "$2" in *converter*) echo "Mach-O arm64";; *) echo "Mach-O x86_64";; esac',
+            "codesign": "exit 0",
+            "sysctl": 'case "$2" in hw.memsize) echo 34359738368;; *) echo "Fixture Silicon";; esac',
+            "cargo": "exit 99",
+            "rustc": "exit 99",
+            "x86_64-w64-mingw32-gcc": "exit 99",
+        }.items():
+            self.program(tools / name, body)
+        self.environment = {
+            "HOME": str(self.home),
+            "PATH": os.pathsep.join((str(tools), "/usr/bin", "/bin", "/usr/sbin", "/sbin")),
+            "PYTHONPATH": str(controls),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        runner = self.home / "public runner"
+        self.repo(runner)
+        (runner / "run-bench-mac.py").write_text(RUNNER.format(tests=str(TESTS)))
+        shutil.copyfile(TESTS / "synthetic_scorer.py", runner / "score-bench-log.py")
+        git(runner, "add", ".")
+        git(runner, "commit", "-qm", "runner fixtures")
+        virage = self.home / "fixture virage"
+        (virage / "tracks").mkdir(parents=True)
+        (virage / "tracks/downtown.toml").write_text('zone = "downtown"\nseconds = 60\n')
+        (virage / "standard.dll").write_bytes(b"fixture standard mod")
+        (virage / "preparation.dll").write_bytes(b"fixture preparation mod")
+
+        wine = self.home / "bench Wine/bin"
+        wine.mkdir(parents=True)
+        for name in ("wine", "wineserver"):
+            self.program(wine / name, "exit 99")
+        (self.home / "bench prefix").mkdir()
+        (self.home / "converter.dylib").touch()
+        (self.home / "game").mkdir()
+        (self.home / "game/test.exe").touch()
+        self.machine_file = self.home / ".config/winmac-pr-bench/config.yaml"
+        self.machine_file.parent.mkdir(parents=True)
+        self.machine_file.write_text("""version: 1
+paths:
+  application_dir: ../../../application data
+  runner_dir: ~/public runner
+  virage_tracks: ~/fixture virage/tracks
+  virage_mod: ~/fixture virage/standard.dll
+  virage_preparation_mod: ~/fixture virage/preparation.dll
+  wine: ~/bench Wine/bin/wine
+  wine_prefix: ~/bench prefix
+  metal_converter: ~/converter.dylib
+  game_exe: ~/game/test.exe
+  data_dir: ~/title data
+""")
+
+        self.source = base / "local source"
+        self.repo(self.source)
+        (self.source / "fixture").write_text('test -z "$BASH_ENV" || exit 1\necho "$WINMAC_PREWARM_JOBS"\n')
+        scripts = self.source / "tools/macos"
+        scripts.mkdir(parents=True)
+        (scripts / "winmac.sh").write_text(BUILD)
+        (scripts / "metal-bridge.sh").write_text(BRIDGE)
+        for name in ("gnullvm-cc.sh", "repro-native.sh"):
+            self.program(scripts / name, "exit 99")
+        git(self.source, "add", "fixture", "tools/macos")
+        git(self.source, "commit", "-qm", "seed")
+        self.config = base / "configs/experiment.yaml"
+        self.config.parent.mkdir()
+        self.config.write_text("""version: 1
+defaults:
+  repository: ../local source
+  threshold_percent: 3
+  shader_jobs: 1
+experiments:
+  - id: synthetic
+    baseline: {revision: main}
+    candidate: {revision: main, env: {WINMAC_TEST: "1"}}
+    notes: Synthetic data only
+""")
+
+    @staticmethod
+    def program(path, body):
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o700)
+
+    @staticmethod
+    def repo(path):
+        out("git", "init", "-q", "-b", "main", path)
+        git(path, "config", "user.email", "test@example.invalid")
+        git(path, "config", "user.name", "Fixture")
+
+    def invoke(self, cwd, *args, expected=0):
+        p = subprocess.run(
+            [CLI, *args],
+            env=self.environment,
+            cwd=cwd,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=45,
+        )
+        self.assertEqual(p.returncode, expected, p.stderr + p.stdout[-1600:])
+        return p.stdout if expected == 0 else p.stdout + p.stderr
+
+    def test_installed_queue(self):
+        self.invoke(self.outside, "plan", "../configs/experiment.yaml")
+        (folder,) = (self.data / "queues").iterdir()
+        plan = json.loads((folder / "plan.lock.json").read_text())
+        packaged = [Path(p) for p in plan["tools"]["files"] if p.endswith("/prbench/cli.py")]
+        self.assertIn("site-packages", str(packaged[0]))
+        e = plan["experiments"][0]
+        self.assertTrue(e["arms"]["A"]["reuse_windows_build"])
+        for arm in e["arms"].values():
+            self.assertEqual(arm["title_data"]["changes"]["frame_rate"]["saved"], "30")
+            self.assertEqual(arm["title_data"]["source"], str(self.home / "title data/7952987A"))
+        self.assertEqual(e["pipeline_quiet_seconds"], 5)
+        self.assertIn(str(self.home / "fixture virage/preparation.dll"), plan["tools"]["files"])
+        self.assertIn(str(self.home / "fixture virage/standard.dll"), plan["tools"]["files"])
+        self.assertEqual(e["repository"], str(self.source))
+        self.assertIn(str(folder), self.invoke(self.other, "status"))
+        # All subsequent commands must survive loss of the source.
+        self.source.rename(self.source.with_name("removed-source"))
+        self.invoke(self.other, "run", self.config)
+        self.assertIn("completed", self.invoke(self.outside, "status"))
+        self.assertIn("Finished", self.invoke(self.outside, "--queue", folder.name, "status", "--watch"))
+        self.invoke(self.other, "resume")
+        self.invoke(self.outside, "report")
+        self.invoke(self.other, "clean", "--dry-run")
+        self.assertFalse((self.home / "Development").exists())
+        self.assertFalse((self.home / "Library/Application Support/winmac-pr-bench" / DATABASE).exists())
+        self.assertEqual(list(self.outside.iterdir()), [])
+        self.assertEqual(list(self.other.iterdir()), [])
+        db = sqlite3.connect(self.data / DATABASE)
+        try:
+            self.assertEqual(db.execute("SELECT count(*) FROM queues").fetchone()[0], 1)
+        finally:
+            db.close()
+        self.assertIn("5.00", (folder / "summary.md").read_text())
+        self.assertTrue((folder / "synthetic-results.md").is_file())
+        result = json.loads((folder / "results.json").read_text())["jobs"]["synthetic"]
+        (attempt,) = result["attempts"]
+        for r in attempt["runs"]:
+            env = r["score"]["meta"]["env_overrides"]
+            self.assertEqual(env["_WINMAC_WIN_BUILT"], "1")
+            self.assertEqual(env["WINMAC_FRAME_RATE"], "120")
+            self.assertEqual(r["settings_checks"]["validation" if r["warm"] else "scored"]["caps"], ["120"])
+            self.assertEqual("WINMAC_PACE_32" in env, r["warm"])
+        self.assertEqual([r["label"] for r in attempt["runs"]][-4:], ["A1", "B1", "B2", "A2"])
+        self.assertEqual(attempt["runs"][0]["prewarm_jobs"], {"only": 1, "recent": 1})
+        for run in attempt["runs"]:
+            self.assertTrue((Path(run["path"]) / "score.json").is_file())
+        for a in e["arms"].values():
+            tree, cache = (Path(a[k].format(attempt=1)) for k in ("tree", "cache"))
+            self.assertTrue(tree.is_relative_to(self.data / "worktrees"))
+            self.assertTrue(cache.is_relative_to(self.home / "Library/Caches/winmac-pr-bench"))
+            self.assertFalse(tree.exists())
+            self.assertFalse((tree.parent / "data").exists())
+            self.assertIn("frame_rate = 30", (self.home / "title data/7952987A/settings.ini").read_text())
+            self.assertFalse(cache.exists())
+            self.assertTrue(Path(a["store"]).is_dir())
+        source = self.outside / "warm cache"
+        (source / "shaders/test/ab").mkdir(parents=True)
+        file = source / "shaders/test/ab/entry"
+        file.write_text("fixture")
+        seed = json.loads(
+            self.invoke(
+                self.other,
+                "seed",
+                "create",
+                "manual",
+                "--experiment",
+                "synthetic",
+                "--source",
+                source,
+                "--arm",
+                "A",
+                "--allow-copy-fallback",
+            )
+        )
+        key = seed["id"]
+        listing = self.invoke(self.outside, "seed", "list")
+        self.assertIn(key, listing)
+        self.assertIn("7 B logical", listing)
+        info = json.loads(self.invoke(self.other, "seed", "inspect", key))
+        self.assertEqual(info["revision"], e["arms"]["A"]["revision"])
+        self.assertEqual(info["inventory"]["logical_bytes"], 7)
+        preview = self.invoke(self.other, "seed", "remove", key, "--dry-run")
+        self.assertIn("Would remove", preview)
+        self.assertIn("7 B logical", preview)
+        self.assertIn("7 B logical", self.invoke(self.other, "seed", "remove", key))
+        self.assertNotIn(key, self.invoke(self.other, "seed", "list"))
+        self.assertEqual(file.read_text(), "fixture")
+        print("Synthetic queue", folder)
+
+    def shared_config(self, overrides=""):
+        baseline = git(self.source, "rev-parse", "HEAD")
+        worktree = self.other / "preparation"
+        git(self.source, "worktree", "add", "--detach", "-q", str(worktree), baseline)
+        rows = []
+        for name in ("first", "second", "third"):
+            (worktree / name).write_text(name)
+            git(worktree, "add", name)
+            git(worktree, "commit", "-qm", name)
+            candidate = git(worktree, "rev-parse", "HEAD")
+            rows.append(
+                f"  - id: {name}\n    baseline: {{revision: {baseline}}}\n"
+                f"    candidate: {{revision: {candidate}}}\n"
+            )
+            git(worktree, "checkout", "-q", "--detach", baseline)
+        rows[1] += overrides
+        self.config.write_text(
+            "version: 1\ndefaults:\n  repository: ../local source\n  threshold_percent: 3\n  shader_jobs: 1\nexperiments:\n"
+            + "".join(rows)
+        )
+        (self.home / "exercise-shared").touch()
+        self.invoke(self.other, "plan", self.config)
+        (folder,) = (self.data / "queues").iterdir()
+        plan = json.loads((folder / "plan.lock.json").read_text())
+        git(self.source, "worktree", "remove", str(worktree))
+        shutil.rmtree(self.source)
+        for arm in plan["experiments"][0]["arms"].values():
+            store = Path(arm["store"])
+            git(store, "gc", "--prune=now")
+            self.assertEqual(
+                git(store, "show-ref", "--verify", "--hash", "refs/pins/" + arm["revision"]), arm["revision"]
+            )
+        return folder, plan
+
+    def test_shared_queue(self):
+        folder, plan = self.shared_config()
+        lock = (folder / "plan.lock.json").read_bytes()
+        (self.home / "interrupt-once").touch()
+        self.invoke(self.other, "resume", expected=130)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual([job["state"] for job in jobs.values()], ["completed", "interrupted", "pending"])
+        preview = self.invoke(self.other, "clean", "--dry-run")
+        self.assertNotIn("shared baseline", preview)
+        self.assertNotIn("shared build", preview)
+        self.assertTrue((folder / "raw/first/1/A1/score.json").is_file())
+        self.assertFalse(Path(plan["experiments"][0]["arms"]["A"]["tree"].format(attempt=1)).exists())
+        producer = jobs["first"]["attempts"][0]
+        (ref,) = producer["shared_baseline"].values()
+        cache = Path(plan["experiments"][1]["arms"]["A"]["cache"].format(attempt=1))
+        snapshot = cache.parents[2] / "shared" / "baseline" / ref["id"] / "marker"
+        self.assertFalse(os.path.samestat(snapshot.stat(), (cache / ".bench-warm.json").stat()))
+        self.invoke(self.other, "resume")
+        self.assertEqual((folder / "plan.lock.json").read_bytes(), lock)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        attempts = [a for job in jobs.values() for a in job["attempts"]]
+        for job in jobs.values():
+            self.assertEqual(job["state"], "completed")
+            scored = [r for r in job["attempts"][-1]["runs"] if not r["warm"]]
+            self.assertEqual([r["label"] for r in scored], ["A1", "B1", "B2", "A2"])
+            self.assertTrue(all(r["valid"] for r in scored))
+        self.assertEqual(len(list((folder / "raw").rglob("*-build.log"))), 4)
+        warm = [r for a in attempts for r in a["runs"] if r["warm"] and r.get("valid")]
+        self.assertEqual(len(warm), 4)
+        self.assertEqual(sum(r["label"].startswith("A") for r in warm), 1)
+        caches = [
+            info
+            for a in attempts
+            for info in a.get("cache_reuse", {}).values()
+            if info["status"] in ("cloned", "copied")
+        ]
+        snapshots = [a["baseline_snapshot"] for a in attempts if "baseline_snapshot" in a]
+        self.assertEqual(len(caches), 5)
+        self.assertEqual(len(snapshots), 1)
+        transfers = caches + snapshots
+        self.assertTrue(all(t["cloned"] + t["copied"] > 0 for t in transfers))
+        self.assertEqual(jobs["third"]["attempts"][0]["cache_reuse"]["A"]["source"], "first")
+        self.assertIn("shared baseline", self.invoke(self.other, "clean", "--dry-run"))
+        self.invoke(self.other, "clean")
+        self.assertTrue((folder / "raw/first/1/A1/score.json").is_file())
+        print(
+            "Shared mock queue: 4 builds, 4 successful preparations, 12 measurements, "
+            f"{len(transfers)} cache transfers ({sum(t['cloned'] for t in transfers)} APFS file clones, "
+            f"{sum(t['copied'] for t in transfers)} file copies)"
+        )
+
+    def test_shared_queue_incompatible_inputs(self):
+        folder, _ = self.shared_config('    env: {WINMAC_FRAME_RATE: "90"}\n')
+        self.invoke(self.other, "resume")
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        second = jobs["second"]["attempts"][0]
+        self.assertEqual(second["build_reuse"]["A"]["status"], "build")
+        self.assertEqual(second["runs"][0]["label"], "A-prep1")
+        self.assertEqual(jobs["third"]["attempts"][0]["build_reuse"]["A"]["status"], "reused")
+
+    def test_shared_queue_cold_clone(self):
+        folder, _ = self.shared_config()
+        (self.home / "interrupt-once").touch()
+        self.invoke(self.other, "resume", expected=130)
+        (self.home / "force-cold").touch()
+        self.invoke(self.other, "resume")
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        attempt = jobs["second"]["attempts"][-1]
+        self.assertEqual(attempt["retries"], {"cold-A": 1})
+        self.assertEqual(attempt["cache_reuse"]["A"]["fallback"], "shared baseline cold; full preparation")
+        warmed_a = next(r for r in attempt["runs"] if r["label"] == "A-prep1")
+        self.assertFalse(warmed_a.get("reuse_offline", False))
+        self.assertEqual(
+            [r["label"] for r in attempt["runs"] if not r["warm"] and r["valid"]],
+            ["A1", "B1", "B2", "A2"],
+        )
+
+    def test_machine_config(self):
+        file = self.machine_file
+        explicit = file.read_text()
+        source = self.home / "title data/0123ABCD"
+        (self.home / "title data/7952987A").rename(source)
+        explicit = (
+            explicit.replace("version: 1", 'version: 1\ntitle_id: "0123abcd"')
+            + "  cache_dir: ~/local caches\n"
+        )
+        file.write_text(explicit.replace("~/fixture virage/preparation.dll", "~/missing preparation.dll"))
+        self.assertIn("missing prerequisites", self.invoke(self.other, "doctor", expected=2))
+        file.write_text(explicit)
+        self.assertIn(str(source), self.invoke(self.other, "doctor"))
+        self.assertFalse(self.data.exists())
+        self.invoke(self.outside, "plan", self.config)
+        (folder,) = (self.data / "queues").iterdir()
+        plan = json.loads((folder / "plan.lock.json").read_text())
+        self.assertEqual(plan["machine"]["title_id"], source.name)
+        for a in plan["experiments"][0]["arms"].values():
+            self.assertEqual(a["title_data"]["source"], str(source))
+            self.assertTrue(Path(a["cache"]).is_relative_to(self.home / "local caches"))
+        file.write_text(explicit.replace("~/local caches", "~/changed"))
+        self.assertIn("machine settings changed", self.invoke(self.other, "resume", expected=2))
+        self.invoke(self.other, "clean", "--dry-run", expected=2)
+        self.assertIn(str(folder), self.invoke(self.other, "status"))
+        self.assertFalse((self.home / "changed").exists())
+        file.write_text(explicit)
+        self.invoke(self.other, "resume")
+        self.assertIn("completed", self.invoke(self.outside, "status"))
+        self.assertIn("frame_rate = 30", (source / "settings.ini").read_text())
+
+    def test_changed_mod_stops_before_measurement(self):
+        self.invoke(self.outside, "plan", self.config)
+        mod = self.home / "fixture virage/preparation.dll"
+        mod.write_bytes(b"changed fixture mod")
+        output = self.invoke(self.other, "resume", expected=2)
+        self.assertIn("locked tooling changed", output)
+        (folder,) = (self.data / "queues").iterdir()
+        self.assertFalse(list(folder.rglob("A1")))
+
+    def test_gpu_recovery_and_cleanup(self):
+        (self.home / "gpu-reset").touch()
+        self.invoke(self.outside, "plan", self.config)
+        (folder,) = (self.data / "queues").iterdir()
+        self.invoke(self.other, "resume")
+        result = json.loads((folder / "results.json").read_text())["jobs"]["synthetic"]
+        (event,) = result["gpu_events"]
+        self.assertEqual(event["status"], "recovered")
+        self.assertEqual(event["validation"][0]["status"], "passed")
+        self.assertIn("readback passed", (folder / "summary.md").read_text())
+        self.assertTrue((folder / "raw/synthetic/1/B2/winmac.log").is_file())
+        for label in ("A1", "B1", "B2", "A2"):
+            self.assertTrue((folder / f"raw/synthetic/1/{label}-retry1/score.json").is_file())
+        self.invoke(self.other, "clean")
+        self.assertTrue((folder / "raw/synthetic/1/B2/winmac.log").is_file())
+
+    def test_failed_then_successful(self):
+        config = self.config.read_text().replace(
+            "  - id: synthetic",
+            "  - id: crash\n    baseline: {revision: main}\n    candidate: {revision: main}\n  - id: synthetic",
+        )
+        self.config.write_text(config)
+        self.invoke(self.outside, "run", self.config, expected=1)
+        (folder,) = (self.data / "queues").iterdir()
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual([j["state"] for j in jobs.values()], ["failed", "completed"])
+        a = jobs["crash"]["attempts"][0]
+        self.assertEqual(a["retries"], {"cpu": 1})
+        self.assertEqual(len(a["failures"]), 2)
+        self.assertIn("exhausted", a["error"])
+        self.assertTrue((Path(a["raw"]) / "B1-retry1/winmac.log").exists())
+        self.assertNotIn("comparison", a)
+        self.assertEqual(a["failures"][0]["health"], "passed")
+        self.assertEqual(a["failures"][0]["exit"], 1)
+        self.assertTrue((Path(a["raw"]) / "B1/winmac.log").exists())
+        self.assertIn("CPU exception", self.invoke(self.other, "status"))
+        self.assertIn("CPU exception", (folder / "summary.md").read_text())
+        self.assertIn("continue", (folder / "crash-results.md").read_text())
+        self.assertEqual(
+            [r["label"] for r in jobs["synthetic"]["attempts"][0]["runs"]][-4:], ["A1", "B1", "B2", "A2"]
+        )
+        print("Mixed synthetic queue", folder)

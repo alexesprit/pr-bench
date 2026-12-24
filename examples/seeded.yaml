@@ -1,0 +1,17 @@
+version: 1
+defaults:
+  repository: ./prepared.git
+  profile: series-x
+  cache:
+    mode: seeded
+    seed: series-x-reference
+    allow_copy_fallback: false
+experiments:
+  - id: barrier-flags
+    baseline:
+      revision: "1111111111111111111111111111111111111111"
+      env: {WINMAC_MTL4_CLAMP_BARRIER: "0"}
+    candidate:
+      revision: "1111111111111111111111111111111111111111"
+      env: {WINMAC_MTL4_CLAMP_BARRIER: "1"}
+    limitations: Verify barrier execution and image quality separately.

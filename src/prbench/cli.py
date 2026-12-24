@@ -1,0 +1,228 @@
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+from . import paths, recovery, seeds, shared, title_data
+from .config import cache_policy, load, require
+from .execute import execute
+from .live import idle
+from .plan import prerequisites
+from .progress import watch
+from .report import report
+from .resources import clean
+from .sizes import format_size
+from .state import Halt, Queue, create, exclusive, has_queue
+from .timing import timed, totals
+
+
+def parse():
+    p = argparse.ArgumentParser(prog="winmac-pr-bench", allow_abbrev=False)
+    p.add_argument("--queue", help="select a saved queue ID instead of current")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", help="check machine prerequisites without building or starting Wine")
+    for name, description in (
+        ("validate", "check a prepared experiment YAML"),
+        ("plan", "import and lock explicit revisions from a prepared YAML"),
+        ("run", "execute a prepared experiment YAML"),
+    ):
+        s = sub.add_parser(name, help=description, description=description)
+        s.add_argument("file", type=Path, help="YAML with explicit baseline and candidate revisions")
+    sub.add_parser("status").add_argument(
+        "--watch", action="store_true", help="follow this queue every second until it stops"
+    )
+    for name in ("resume", "report"):
+        sub.add_parser(name)
+    sub.add_parser("retry").add_argument("experiment")
+    recover = sub.add_parser("recover", help="revalidate a stopped GPU experiment and restart the sequence")
+    recover.add_argument("experiment")
+    recover.add_argument(
+        "--check", action="store_true", help="audit retained preparation without Wine or gameplay"
+    )
+    sub.add_parser("clean").add_argument("--dry-run", action="store_true")
+    seed = sub.add_parser("seed").add_subparsers(dest="action", required=True)
+    seed.add_parser("list")
+    seed.add_parser("inspect").add_argument("id")
+    remove = seed.add_parser("remove")
+    remove.add_argument("id")
+    remove.add_argument("--dry-run", action="store_true")
+    add = seed.add_parser("create", help="use the selected plan arm as source provenance")
+    add.add_argument("name")
+    add.add_argument("--source", type=Path, required=True)
+    add.add_argument("--experiment", required=True)
+    add.add_argument("--arm", choices=("A", "B"), required=True)
+    add.add_argument("--allow-copy-fallback", action="store_true")
+    return p.parse_args()
+
+
+def doctor():
+    m = paths.machine
+    file = paths.config_path()
+    print("Machine configuration", file if file.exists() else "defaults and environment")
+    for key, value in m.snapshot().items():
+        print(f"  {key} = {value if value is not None else 'auto'}")
+    prerequisites()
+    for root in (m.application_dir, m.cache_dir, paths.lease_path().parent):
+        parent = root
+        while not parent.exists():
+            parent = parent.parent
+        require(parent.is_dir() and os.access(parent, os.W_OK | os.X_OK), f"cannot write to {root}")
+    source = m.data_dir / m.title_id
+    title_data.read_settings(source)
+    print("Title source", source)
+    print("Machine path checks passed")
+
+
+def seed_command(args):
+    catalog = seeds.catalog()
+    if args.action == "list":
+        for key, s in catalog.items():
+            print(
+                key,
+                s["name"],
+                "available" if s["ready"] else "unpublished",
+                s["arm"],
+                s["revision"],
+                s["identity"]["profile"],
+                format_size(s["inventory"]["logical_bytes"]),
+                "logical",
+            )
+        return
+    if args.action == "inspect":
+        require(args.id in catalog, "unknown seed ID")
+        s = catalog[args.id]
+        seeds.verify(s, contents=True)
+        print(json.dumps(s, indent=2))
+        return
+    with exclusive():
+        q = Queue(args.queue)
+        paths.check_plan(q.spec)
+        if args.action == "remove":
+            require(args.id in catalog, "unknown seed ID")
+            if not args.dry_run:
+                idle()
+            seeds.remove(q.db, catalog[args.id], args.dry_run)
+            return
+        cache_policy({"seed": args.name})
+        require(
+            len(args.name) != 32 or not all(c in "0123456789abcdef" for c in args.name),
+            "seed name reserved for ID",
+        )
+        e = next((e for e in q.spec["experiments"] if e["id"] == args.experiment and "skip" not in e), None)
+        require(e, "unknown source experiment")
+        source = args.source.expanduser().absolute()
+        idle()
+        transfer = {}
+        ref = seeds.freeze(
+            q, e, args.arm, source, args.name, args.allow_copy_fallback, transfer, external=True
+        )
+        ref["transfer"] = transfer
+        print(json.dumps(ref, indent=2))
+
+
+def main():
+    args = parse()
+    mask = os.umask(0o077)
+    cmd = args.command
+    previous = paths.machine
+    try:
+        if cmd != "validate":
+            paths.machine = paths.load_machine()
+        if cmd == "doctor":
+            doctor()
+            return 0
+        if cmd == "seed":
+            seed_command(args)
+            return 0
+        if cmd in ("validate", "plan", "run"):
+            require(not args.queue, "use resume with --queue")
+            file = args.file.expanduser().resolve(strict=True)
+            rows = load(file.read_text(), base=file.parent)
+            if cmd == "validate":
+                print(f"Valid configuration, {len(rows)} experiments")
+                return 0
+        if cmd == "status":
+            q = Queue(args.queue, readonly=True)
+            if args.watch:
+                watch(q)
+            else:
+                q.status()
+            return 0
+        with exclusive() as lease:
+            if cmd == "plan":
+                q = create(rows)
+                if any("skip" in e for e in q.spec["experiments"]):
+                    report(q)
+                print(json.dumps(q.spec, indent=2))
+                print(q.folder / "plan.lock.json")
+                return 0
+            if cmd == "run":
+                q = Queue() if has_queue() else None
+                if not q or q.config != rows or any(j["attempts"] for j in q.jobs.values()):
+                    q = create(rows)
+                print("Locked plan", q.folder / "plan.lock.json", flush=True)
+            else:
+                q = Queue(args.queue)
+            if cmd != "report":
+                paths.check_plan(q.spec)
+            if cmd == "recover":
+                recovery.authorize(q, args.experiment, lease, args.check)
+                if args.check:
+                    print("Offline audit only · Wine / Metal 4 health check still required")
+                    return 0
+                return execute(q, lease)
+            if cmd == "clean":
+                if not args.dry_run:
+                    idle()
+                for e in q.spec["experiments"]:
+                    j = q.jobs[e["id"]]
+                    for i, a in enumerate(j["attempts"], 1):
+                        with timed(a, "cleanup"):
+                            records = clean(q, e, i, args.dry_run)
+                        if records and not args.dry_run:
+                            cp = j.get("checkpoint")
+                            if cp and cp["generation"] == i:
+                                cp["retired"] = True
+                            a.setdefault("cleanup", []).extend(records)
+                            a["phase_totals"] = totals(a)
+                            q.save(e["id"], j["state"], j.get("step", ""))
+                shared.clean(q, args.dry_run)
+                if args.dry_run:
+                    return 0
+            if cmd in ("clean", "report"):
+                report(q)
+                return 0
+            if cmd == "retry" and q.jobs.get(args.experiment, {}).get("state") == "skipped":
+                # No runnable revision was locked. Keep the original plan immutable.
+                row = next(row for row in q.config if row["id"] == args.experiment)
+                q = create([row])
+                print("New one-experiment plan", q.folder, flush=True)
+                return execute(q, lease)
+            return execute(q, lease, getattr(args, "experiment", None))
+    except KeyboardInterrupt:
+        print(
+            "Stopped watching." if cmd == "status" else "Interrupted. Use resume to continue.",
+            file=sys.stderr,
+        )
+        return 130
+    except (
+        ValueError,
+        Halt,
+        OSError,
+        subprocess.SubprocessError,
+        sqlite3.Error,
+        yaml.YAMLError,
+        TypeError,
+        IndexError,
+        KeyError,
+    ) as exc:
+        print(f"{cmd} stopped: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        paths.machine = previous
+        os.umask(mask)

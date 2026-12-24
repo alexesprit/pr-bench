@@ -1,0 +1,17 @@
+WinMac-derived build and recovery helpers
+Copyright (c) 2026 WinMac contributors
+Modifications and standalone harness copyright (c) 2026 alexesprit
+
+This directory is provided under GPL-3.0-or-later. See COPYING and
+UPSTREAM-NOTICE. The files are separate subprocess inputs to the MIT CLI.
+
+Upstream reference is WinMac revision d58509e1fc4c166739a19e3df516728f1a0b58b1.
+The build helper follows tools/macos/winmac.sh. The probe uses conventions
+and control flow matching tools/macos/metal-bridge.sh,
+crates/winmac-gpu/src/metal/bridge.rs and
+tools/metal/bridge/mtl4-queue-recovery.h. Upstream history credits
+dartersfloss and sahib453 for the relevant WinMac material.
+
+These helpers were adapted for isolated worktrees, short token readback
+and private Wine prefixes in December 2026. In the December 2026 licensing
+cleanup the PE marking step moved into the separate probe build script.

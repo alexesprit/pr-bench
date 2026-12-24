@@ -1,0 +1,10 @@
+version: 1
+# Plan for seed creation with an operator-supplied cache and provenance.
+defaults:
+  repository: ./prepared.git
+  profile: series-x
+  cache: {mode: cold}
+experiments:
+  - id: reference
+    baseline: {revision: "1111111111111111111111111111111111111111"}
+    candidate: {revision: "1111111111111111111111111111111111111111"}

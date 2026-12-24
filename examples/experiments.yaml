@@ -1,0 +1,22 @@
+version: 1
+defaults:
+  repository: ./prepared.git
+  profile: series-x
+  track: downtown
+  runtime: rosetta
+
+# Replace the illustrated revisions and the PR URL.
+experiments:
+  - pr: 42
+    baseline: {revision: "1111111111111111111111111111111111111111"}
+    candidate:
+      revision: "2222222222222222222222222222222222222222"
+      env: {WINMAC_METAL_FAST_SLOTS: "1"}
+    provenance:
+      url: https://github.com/example/WinMac/pull/42
+      title: Example prepared integration
+      original_head: "3333333333333333333333333333333333333333"
+      upstream_main: "1111111111111111111111111111111111111111"
+      dependencies: []
+      adaptations: []
+    limitations: Verify feature activation separately before attributing a change.

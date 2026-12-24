@@ -1,0 +1,50 @@
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "winmac-pr-bench"
+version = "0.1.0"
+description = "Lock and run reproducible WinMac benchmark queues on Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT AND GPL-3.0-or-later"
+license-files = [
+    "LICENSE",
+    "src/prbench/helpers/winmac/COPYING",
+    "src/prbench/helpers/winmac/NOTICE",
+    "src/prbench/helpers/winmac/UPSTREAM-NOTICE",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Benchmark",
+]
+dependencies = ["PyYAML>=6.0.3,<7", "rich>=13,<16"]
+
+[project.scripts]
+winmac-pr-bench = "prbench.cli:main"
+
+[tool.uv.build-backend]
+module-name = "prbench"
+source-include = [
+    "PREPARE.md",
+    "THIRD_PARTY.md",
+    "config.yaml.example",
+    "examples/*.yaml",
+    "tests/*.py",
+]
+
+[tool.ruff]
+line-length = 110
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "*.md" },
+    { file = "config.yaml.example" },
+    { file = "examples/*.yaml" },
+    { file = "src/prbench/**" },
+    { file = "tests/*" },
+]

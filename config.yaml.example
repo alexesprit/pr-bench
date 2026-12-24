@@ -1,0 +1,18 @@
+# Copy to ~/.config/winmac-pr-bench/config.yaml and configure the inputs.
+# Paths may be absolute, home-relative or relative to this file.
+version: 1
+title_id: "7952987A"
+paths:
+  runner_dir: ~/Benchmarks/winmac-bench-macos
+  virage_tracks: ~/Benchmarks/VIrage/tracks
+  virage_mod: ~/Benchmarks/VIrage/standard/virage.dll
+  virage_preparation_mod: ~/Benchmarks/VIrage/preparation/virage.dll
+  game_exe: ~/Games/Title/game.exe
+  # Parent of the title ID directory with settings.ini, saves and storage.
+  data_dir: ~/Benchmarks/Title Data
+  wine: ~/Benchmarks/Wine/bin/wine
+  wine_prefix: ~/Benchmarks/Wine Prefix
+  metal_converter: ~/Benchmarks/Metal Tools/libmetalirconverter.dylib
+  # fsr4_root: ~/Benchmarks/FSR4
+  # application_dir: ~/Library/Application Support/winmac-pr-bench
+  # cache_dir: ~/Library/Caches/winmac-pr-bench

@@ -1,0 +1,21 @@
+version: 1
+defaults:
+  # Relative to this YAML file. Git reads from this repository only.
+  repository: ../../WinMac
+experiments:
+  - id: same-revision-flags
+    baseline:
+      revision: main
+      env: {WINMAC_METAL_FAST_SLOTS: "0"}
+    candidate:
+      revision: main
+      env: {WINMAC_METAL_FAST_SLOTS: "1"}
+    limitations: Check support and activation on this revision before attributing results.
+
+  - id: published-vs-local
+    repository: sahib453/WinMac
+    baseline: {revision: main}
+    candidate:
+      source_repo: ../../WinMac
+      revision: HEAD
+    notes: Imports the committed local revision and pins it in the managed cache.
