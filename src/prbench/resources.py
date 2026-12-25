@@ -82,7 +82,7 @@ def prepare(q, arm):
     title_data.prepare(arm, data)
 
 
-def clean(q, e, index, dry=False, records=None):
+def clean(q, e, index, dry=False, records=None, *, verbose=True):
     # Reconstruct paths from the locked job and ordinal, never from runner output.
     policy = e["cleanup"]
     if records is None:
@@ -127,7 +127,7 @@ def clean(q, e, index, dry=False, records=None):
                     for name in files
                 )
             records.append(rec)
-            if not q.refresh:
+            if verbose and not q.refresh:
                 action = ("Would remove" if dry else "Removing") if enabled else "Keep"
                 usage = f"{format_size(size * 1024)} allocated (du)"
                 if "logical_bytes" in rec:

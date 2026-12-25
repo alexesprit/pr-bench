@@ -14,6 +14,7 @@ from . import cache_stats, paths, resources, snapshots
 from .config import WORKLOAD, require
 from .plan import clean_env, digest
 from .revisions import git, out
+from .sizes import format_size
 
 WINDOWS = "x86_64-pc-windows-gnullvm"
 PRIVATE_ENV = {
@@ -503,13 +504,14 @@ def restore_baseline(q, e, attempt, entry, fingerprint):
     return False
 
 
-def clean(q, dry):
+def clean(q, dry, *, verbose=True):
     # Private attempt cleanup never visits shared roots. An explicit clean may
     # release them after every job reaches a terminal state.
     from .state import FINAL
 
     if any(j["state"] not in FINAL for j in q.jobs.values()):
-        return
+        return 0
+    preview_kib = 0
     for kind, flag in (
         ("build", "build_artifacts"),
         ("offline", "shader_caches"),
@@ -524,7 +526,15 @@ def clean(q, dry):
                 continue
             resources.verify(q, path)
             require(shutil.rmtree.avoids_symlink_attacks, "safe directory removal unavailable")
-            print("Would remove" if dry else "Removing", "shared", kind, path)
-            if not dry:
+            if dry:
+                size = int(out("du", "-sk", path).split()[0])
+                preview_kib += size
+                if verbose:
+                    print(
+                        f"Would remove · shared {kind} · {format_size(size * 1024)} allocated (du) · {path}"
+                    )
+            else:
+                print("Removing", "shared", kind, path)
                 shutil.rmtree(path)
                 q.db.execute("DELETE FROM owned WHERE path=? AND queue=?", (name, q.folder.name))
+    return preview_kib

@@ -60,14 +60,19 @@ The Series X recipe retains a 1472×828 internal render at 2560×1440 output, Ba
 | `retry EXPERIMENT` | Re-run one experiment from its locked inputs, or replan a skipped revision |
 | `recover EXPERIMENT --check` | Audit the journal and retained preparation for a stopped GPU failure |
 | `recover EXPERIMENT` | Verify teardown, run the GPU recovery gate, and restart the sequence if healthy |
-| `clean --dry-run` | Preview cleanup of owned resources |
+| `clean --dry-run [--verbose]` | Estimate the total allocated size cleanup would remove. Add `--verbose` for individual resources |
 | `clean` | Apply cleanup policy while preserving raw evidence |
+| `results remove QUEUE_ID` | Remove generated reports and raw evidence for one saved queue |
 
 Add `--queue QUEUE_ID` before the command to select a saved queue. Each queue has `plan.lock.json`, `summary.md`, per-experiment reports, `results.json` and a `raw/` directory. Raw logs, plans and JSON evidence can expose local paths and workload data. Review any excerpts before sharing them.
 
 Preparation copies title data into each arm's workspace. Separate shader caches keep baseline and candidate writes isolated. A compatible build can be reused across recognized runtime-only flag changes. Baseline offline prewarm is saved separately after the pinned runner reports success and its shader counters validate. An offline snapshot restores the shader cache and still requires live warmup. A live-ready snapshot also requires matching workload, activation, and pipeline readiness evidence. Both snapshot stages are read-only and each experiment runs against a private writable cache. A failed live pass leaves any earlier verified snapshots available.
 
 Cache seeds import a unified benchmark cache, strip warm markers and require each destination to pass readiness checks. Use `seed list`, `seed inspect ID`, `seed create --help` and `seed remove ID --dry-run` to inspect and manage snapshots. APFS space savings depend on shared blocks. Cleanup output reports logical sizes, allocation estimates and observed free-space changes.
+
+Add `--seeds` to include unused saved cache seeds in queue cleanup. Use `clean --seeds --dry-run --verbose` to see which seeds would be removed and which queues protect the rest. Add `-f` (or `--force`) to include protected seeds. Removing a protected seed can prevent an existing queue from resuming or retrying.
+
+Use `results remove QUEUE_ID` for one saved queue, or add `--results` to `clean` to remove results across all eligible saved queues in addition to regular cleanup. Both commands accept `--dry-run` and `--verbose`. Results include the generated Markdown reports, `results.json`, and the `raw/` evidence. The locked plan and queue journal are retained, so `status` still works and `report` can regenerate reports from the journal. Queues with pending, interrupted, failed, or otherwise retryable jobs are protected by default. Use `-f` (or `--force`) to remove protected results and accept the loss of evidence needed for recovery or diagnosis.
 
 Recoverable failures leave diagnostic evidence and allow healthy experiments to proceed. An interrupted or rejected measurement restarts from A1. The CLI can reuse preparation only after verifying its inputs and checksums. An unresolved fault, ambiguous teardown or changed environment stops execution. Close other Wine sessions before running. Use a fresh state directory for this version and archive any earlier state separately with its raw results.
 

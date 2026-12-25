@@ -12,6 +12,7 @@ from pathlib import Path
 from . import paths, resources
 from .config import WORKLOAD, require
 from .failures import Halt
+from .revisions import out
 from .sizes import format_size
 from .snapshots import artifacts, duplicate, inventory, safe_dir
 
@@ -258,12 +259,10 @@ def initialize(q, e, attempt, arm):
     duplicate(verify(seed), dest, policy["allow_copy_fallback"], info, expected=ref["inventory"])
 
 
-def remove(db, seed, dry):
+def _protected_queues(db, keys):
     from .state import Queue
 
-    key = seed["id"]
-    require(catalog().get(key) == seed, "unknown or changed seed")
-    root = directory(key)
+    protected = {}
     for (name,) in db.execute("SELECT id FROM queues").fetchall():
         q = Queue(name, readonly=True)
         try:
@@ -276,19 +275,58 @@ def remove(db, seed, dry):
                     job.get("seed_lock"),
                     job.get("published_seed"),
                 ):
-                    require(not ref or ref["id"] != key, f"seed referenced by resumable queue {name}")
+                    if ref and ref["id"] in keys:
+                        protected.setdefault(ref["id"], set()).add(name)
         finally:
             q.db.close()
+    return protected
+
+
+def _delete(db, seed):
+    require(shutil.rmtree.avoids_symlink_attacks, "unsafe seed removal unavailable")
+    verify(seed)
+    shutil.rmtree(directory(seed["id"]))
+    db.execute("DELETE FROM cache_seeds WHERE id=?", (seed["id"],))
+
+
+def remove(db, seed, dry):
+    key = seed["id"]
+    require(catalog().get(key) == seed, "unknown or changed seed")
+    queues = _protected_queues(db, {key}).get(key)
+    if queues:
+        raise ValueError(f"seed referenced by resumable queue {min(queues)}")
     verify(seed, contents=True)
     print(
         "Would remove" if dry else "Removing",
-        root,
+        directory(key),
         format_size(seed["inventory"]["logical_bytes"]),
         "logical",
     )
-    if dry:
-        return
-    require(shutil.rmtree.avoids_symlink_attacks, "unsafe seed removal unavailable")
-    verify(seed)
-    shutil.rmtree(root)
-    db.execute("DELETE FROM cache_seeds WHERE id=?", (key,))
+    if not dry:
+        _delete(db, seed)
+
+
+def clean(db, dry, *, force=False, verbose=False):
+    items = catalog()
+    if not items:
+        return 0
+    protected = _protected_queues(db, items.keys())
+    preview_kib = 0
+    for key, seed in items.items():
+        queues = protected.get(key)
+        label = f"seed {key} ({seed['name']})"
+        protection = f" · referenced by resumable queues {', '.join(sorted(queues))}" if queues else ""
+        if queues and not force:
+            if verbose:
+                print(f"Keep · {label}{protection}")
+            continue
+        verify(seed, contents=True)
+        if dry:
+            size = int(out("du", "-sk", directory(key)).split()[0])
+            preview_kib += size
+            if verbose:
+                print(f"Would remove · {label} · {format_size(size * 1024)} allocated (du){protection}")
+        else:
+            print(f"Removing · {label}{protection}")
+            _delete(db, seed)
+    return preview_kib

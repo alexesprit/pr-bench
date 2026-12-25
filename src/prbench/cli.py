@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from . import paths, recovery, seeds, shared, title_data
+from . import paths, queue_results, recovery, seeds, shared, title_data
 from .config import cache_policy, load, require
 from .execute import execute
 from .live import idle
@@ -55,7 +55,24 @@ def parse():
         action="store_true",
         help="allow changed CLI code with all other locked inputs intact",
     )
-    sub.add_parser("clean").add_argument("--dry-run", action="store_true")
+    cleanup = sub.add_parser("clean")
+    cleanup.add_argument("--dry-run", action="store_true", help="estimate how much cleanup would remove")
+    cleanup.add_argument("--verbose", action="store_true", help="show individual resources in the preview")
+    cleanup.add_argument("--seeds", action="store_true", help="also remove unused saved cache seeds")
+    cleanup.add_argument("--results", action="store_true", help="also remove results for all eligible queues")
+    cleanup.add_argument(
+        "-f", "--force", action="store_true", help="include seeds or results protected for resume or retry"
+    )
+    results = sub.add_parser("results").add_subparsers(dest="action", required=True)
+    remove_results = results.add_parser("remove", help="remove generated results for one saved queue")
+    remove_results.add_argument("id", metavar="QUEUE_ID")
+    remove_results.add_argument(
+        "--dry-run", action="store_true", help="estimate the size of the queue results"
+    )
+    remove_results.add_argument("--verbose", action="store_true", help="show individual files in the preview")
+    remove_results.add_argument(
+        "-f", "--force", action="store_true", help="include results needed to resume or retry"
+    )
     seed = sub.add_parser("seed").add_subparsers(dest="action", required=True)
     seed.add_parser("list")
     seed.add_parser("inspect").add_argument("id")
@@ -68,7 +85,12 @@ def parse():
     add.add_argument("--experiment", required=True)
     add.add_argument("--arm", choices=("A", "B"), required=True)
     add.add_argument("--allow-copy-fallback", action="store_true")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.command == "clean" and args.force and not (args.seeds or args.results):
+        cleanup.error("--force requires --seeds or --results")
+    if args.command == "results" and args.queue:
+        remove_results.error("select the queue with QUEUE_ID")
+    return args
 
 
 def check_rust(directory, config=None):
@@ -218,6 +240,14 @@ def main():
                 q.status()
             return 0
         with exclusive() as lease:
+            if cmd == "results":
+                q = Queue(args.id, readonly=True)
+                if not args.dry_run:
+                    idle()
+                size = queue_results.remove(q, args.dry_run, force=args.force, verbose=args.verbose)
+                if args.dry_run:
+                    print(f"Estimated total to remove: {format_size(size * 1024)}")
+                return 0
             if cmd == "plan":
                 q = create(rows)
                 if any("skip" in e for e in q.spec["experiments"]):
@@ -246,20 +276,37 @@ def main():
                 if not args.dry_run:
                     require_teardown(q)
                     idle()
+                preview_kib = 0
                 for e in q.spec["experiments"]:
                     j = q.jobs[e["id"]]
                     for i, a in enumerate(j["attempts"], 1):
                         with timed(a, "cleanup"):
-                            records = clean(q, e, i, args.dry_run)
-                        if records and not args.dry_run:
+                            records = clean(q, e, i, args.dry_run, verbose=not args.dry_run or args.verbose)
+                        if args.dry_run:
+                            sizes = {Path(record["path"]): record["KiB"] for record in records}
+                            for record in records:
+                                if record["action"] == "remove":
+                                    preview_kib += record["KiB"]
+                                    if record["resource"] == "worktree":
+                                        # du includes target, which is either counted separately or kept.
+                                        preview_kib -= sizes.get(Path(record["path"]) / "target", 0)
+                        elif records:
                             cp = j.get("checkpoint")
                             if cp and cp["generation"] == i:
                                 cp["retired"] = True
                             a.setdefault("cleanup", []).extend(records)
                             a["phase_totals"] = totals(a)
                             q.save(e["id"], j["state"], j.get("step", ""))
-                shared.clean(q, args.dry_run)
+                preview_kib += shared.clean(q, args.dry_run, verbose=args.verbose)
+                if args.seeds:
+                    preview_kib += seeds.clean(q.db, args.dry_run, force=args.force, verbose=args.verbose)
+                if args.results:
+                    preview_kib += queue_results.clean(
+                        q.db, args.dry_run, force=args.force, verbose=args.verbose
+                    )
                 if args.dry_run:
+                    print(f"Estimated total to remove: {format_size(preview_kib * 1024)}")
+                if args.dry_run or args.results:
                     return 0
             if cmd in ("clean", "report"):
                 report(q)

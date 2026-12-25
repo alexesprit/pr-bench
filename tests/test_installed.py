@@ -12,6 +12,7 @@ from pathlib import Path
 
 from prbench.paths import DATABASE
 from prbench.revisions import git, out
+from prbench.sizes import format_size
 
 TESTS = Path(__file__).resolve().parent
 CLI = os.environ.get("TEST_PR_BENCH_CLI", str(Path(sys.executable).with_name("winmac-pr-bench")))
@@ -289,7 +290,9 @@ experiments:
         self.assertIn("Finished", self.invoke(self.outside, "--queue", folder.name, "status", "--watch"))
         self.invoke(self.other, "resume")
         self.invoke(self.outside, "report")
-        self.invoke(self.other, "clean", "--dry-run")
+        self.assertEqual(
+            self.invoke(self.other, "clean", "--dry-run").strip(), "Estimated total to remove: 0 B"
+        )
         self.assertFalse((self.home / "Development").exists())
         self.assertFalse((self.home / "Library/Application Support/winmac-pr-bench" / DATABASE).exists())
         self.assertEqual(list(self.outside.iterdir()), [])
@@ -356,6 +359,133 @@ experiments:
         self.assertEqual(file.read_text(), "fixture")
         print("Synthetic queue", folder)
 
+    def test_clean_saved_seeds(self):
+        self.invoke(self.other, "plan", self.config)
+        (selected,) = (self.data / "queues").iterdir()
+        source = self.outside / "warm cache"
+        (source / "shaders/test/ab").mkdir(parents=True)
+        (source / "shaders/test/ab/entry").write_text("fixture")
+        seed_ids = {}
+        for name in ("pinned", "unused"):
+            seed = self.invoke(
+                self.other,
+                "seed",
+                "create",
+                name,
+                "--experiment",
+                "synthetic",
+                "--arm",
+                "A",
+                "--source",
+                source,
+                "--allow-copy-fallback",
+            )
+            seed_ids[name] = json.loads(seed)["id"]
+        pinned, unused = (seed_ids[name] for name in ("pinned", "unused"))
+        self.config.write_text(
+            self.config.read_text().replace(
+                "defaults:\n", f"defaults:\n  cache: {{mode: seeded, seed: {pinned}}}\n"
+            )
+        )
+        self.invoke(self.other, "plan", self.config)
+        (dependent,) = set((self.data / "queues").iterdir()) - {selected}
+        locked = (dependent / "plan.lock.json").read_bytes()
+        path = self.data / "cache-seeds"
+        sizes = {key: int(out("du", "-sk", path / key).split()[0]) * 1024 for key in seed_ids.values()}
+
+        def clean(*options, expected=0):
+            return self.invoke(self.outside, "--queue", selected.name, "clean", *options, expected=expected)
+
+        self.assertIn("--force requires --seeds", clean("-f", expected=2))
+        self.assertEqual(clean("--dry-run").strip(), "Estimated total to remove: 0 B")
+        preview = clean("--seeds", "--dry-run").strip().splitlines()
+        self.assertEqual(preview, [f"Estimated total to remove: {format_size(sizes[unused])}"])
+        verbose = clean("--seeds", "--dry-run", "--verbose")
+        self.assertIn(f"Would remove · seed {unused}", verbose)
+        self.assertIn(
+            f"Keep · seed {pinned} (pinned) · referenced by resumable queues {dependent.name}", verbose
+        )
+        forced = clean("--seeds", "--force", "--dry-run", "--verbose")
+        self.assertIn(f"Would remove · seed {pinned}", forced)
+        self.assertIn(f"Estimated total to remove: {format_size(sum(sizes.values()))}", forced)
+        self.assertTrue((path / unused).is_dir())
+        self.assertTrue((path / pinned).is_dir())
+
+        clean("--seeds")
+        self.assertFalse((path / unused).exists())
+        self.assertTrue((path / pinned).is_dir())
+        clean("--seeds", "-f")
+        self.assertFalse((path / pinned).exists())
+        self.assertEqual(self.invoke(self.other, "seed", "list").strip(), "")
+        self.assertEqual((dependent / "plan.lock.json").read_bytes(), locked)
+
+    def test_remove_queue_results(self):
+        folders = []
+        for _ in range(3):
+            self.invoke(self.other, "plan", self.config)
+            (folder,) = set((self.data / "queues").iterdir()) - set(folders)
+            folders.append(folder)
+            if len(folders) < 3:
+                self.invoke(self.other, "resume")
+            else:
+                self.invoke(self.other, "report")
+        first, second, pending = folders
+        (pending / "raw").mkdir(exist_ok=True)
+        (pending / "raw" / "fixture.log").write_text("pending evidence")
+        locked = {folder: (folder / "plan.lock.json").read_bytes() for folder in folders}
+        names = ("summary.md", "results.json", "synthetic-results.md", "raw")
+
+        def size(folder):
+            return sum(int(out("du", "-sk", folder / name).split()[0]) * 1024 for name in names)
+
+        def preview_total(count):
+            return f"Estimated total to remove: {format_size(count)}"
+
+        individual = ("results", "remove", first.name)
+        self.assertEqual(
+            self.invoke(self.outside, *individual, "--dry-run").strip(), preview_total(size(first))
+        )
+        eligible_total = size(first) + size(second)
+        bulk = ("clean", "--results")
+        self.assertEqual(self.invoke(self.outside, *bulk, "--dry-run").strip(), preview_total(eligible_total))
+        verbose = self.invoke(self.outside, *bulk, "--dry-run", "--verbose")
+        self.assertIn(f"Keep · queue {pending.name}", verbose)
+        self.assertIn(f"Would remove · queue {second.name}", verbose)
+        self.assertEqual(
+            self.invoke(self.outside, *bulk, "-f", "--dry-run").strip(),
+            preview_total(eligible_total + size(pending)),
+        )
+        self.assertIn(
+            "still has jobs that can resume or retry",
+            self.invoke(self.outside, "results", "remove", pending.name, expected=2),
+        )
+        self.assertTrue(all((folder / name).exists() for folder in folders for name in names))
+
+        # A linked result must never remove or change the linked file.
+        outside_report = self.outside / "unrelated-report.md"
+        outside_report.write_text("keep this file")
+        report = first / "summary.md"
+        report.rename(first / "saved-summary.md")
+        report.symlink_to(outside_report)
+        self.assertIn("unsafe queue results path", self.invoke(self.outside, *individual, "-f", expected=2))
+        self.assertEqual(outside_report.read_text(), "keep this file")
+        self.assertTrue((first / "raw").exists())
+        report.unlink()
+        (first / "saved-summary.md").rename(report)
+
+        self.invoke(self.outside, *individual)
+        self.assertFalse(any((first / name).exists() for name in names))
+        self.assertTrue(all((second / name).exists() for name in names))
+        self.invoke(self.outside, *bulk)
+        self.assertFalse(any((second / name).exists() for name in names))
+        self.assertTrue(all((pending / name).exists() for name in names))
+        self.invoke(self.outside, *bulk, "-f")
+        self.assertFalse(any((folder / name).exists() for folder in folders for name in names))
+        for folder in folders:
+            self.assertEqual((folder / "plan.lock.json").read_bytes(), locked[folder])
+        self.assertIn("completed", self.invoke(self.outside, "--queue", first.name, "status"))
+        self.assertIn("pending", self.invoke(self.outside, "--queue", pending.name, "status"))
+
     def shared_config(self, overrides=""):
         baseline = git(self.source, "rev-parse", "HEAD")
         worktree = self.other / "preparation"
@@ -397,7 +527,7 @@ experiments:
         self.invoke(self.other, "resume", expected=130)
         jobs = json.loads((folder / "results.json").read_text())["jobs"]
         self.assertEqual([job["state"] for job in jobs.values()], ["completed", "interrupted", "pending"])
-        preview = self.invoke(self.other, "clean", "--dry-run")
+        preview = self.invoke(self.other, "clean", "--dry-run", "--verbose")
         self.assertNotIn("shared baseline", preview)
         self.assertNotIn("shared build", preview)
         self.assertTrue((folder / "raw/first/1/A1/score.json").is_file())
@@ -432,7 +562,14 @@ experiments:
         transfers = caches + snapshots
         self.assertTrue(all(t["cloned"] + t["copied"] > 0 for t in transfers))
         self.assertEqual(jobs["third"]["attempts"][0]["cache_reuse"]["A"]["source"], "first")
-        self.assertIn("shared baseline", self.invoke(self.other, "clean", "--dry-run"))
+        preview = self.invoke(self.other, "clean", "--dry-run").strip()
+        verbose = self.invoke(self.other, "clean", "--dry-run", "--verbose").splitlines()
+        self.assertIn("shared baseline", "\n".join(verbose))
+        shared_paths = [Path(line.split(" · ")[-1]) for line in verbose if " · shared " in line]
+        shared_bytes = sum(int(out("du", "-sk", path).split()[0]) * 1024 for path in shared_paths)
+        self.assertGreater(shared_bytes, 0)
+        self.assertEqual(preview, f"Estimated total to remove: {format_size(shared_bytes)}")
+        self.assertEqual(verbose[-1], preview)
         self.invoke(self.other, "clean")
         self.assertTrue((folder / "raw/first/1/A1/score.json").is_file())
         print(
