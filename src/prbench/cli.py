@@ -4,6 +4,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -12,10 +14,11 @@ from . import paths, recovery, seeds, shared, title_data
 from .config import cache_policy, load, require
 from .execute import execute
 from .live import idle
-from .plan import prerequisites
+from .plan import clean_env, prerequisites
 from .progress import watch
 from .report import report
 from .resources import clean
+from .revisions import git, out, store_path
 from .sizes import format_size
 from .state import Halt, Queue, create, exclusive, has_queue, require_teardown
 from .timing import timed, totals
@@ -25,7 +28,10 @@ def parse():
     p = argparse.ArgumentParser(prog="winmac-pr-bench", allow_abbrev=False)
     p.add_argument("--queue", help="select a saved queue ID instead of current")
     sub = p.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", help="check machine prerequisites without building or starting Wine")
+    check = sub.add_parser("doctor", help="check prerequisites and Rust without building or starting Wine")
+    check.add_argument(
+        "file", nargs="?", type=Path, help="check the toolchains pinned by this experiment YAML"
+    )
     for name, description in (
         ("validate", "check a prepared experiment YAML"),
         ("plan", "import and lock explicit revisions from a prepared YAML"),
@@ -65,7 +71,59 @@ def parse():
     return p.parse_args()
 
 
-def doctor():
+def check_rust(directory, config=None):
+    toolchain = tomllib.loads(config)["toolchain"] if config else {}
+    channel = toolchain.get("channel", "")
+    targets = {"x86_64-pc-windows-gnullvm", *toolchain.get("targets", [])}
+    env = clean_env() | {"RUSTUP_AUTO_INSTALL": "0"}
+    for command in ("cargo", "rustc"):
+        version = out(command, "--version", cwd=directory, env=env, timeout=15)
+        if channel and channel[0].isdigit():
+            pinned = channel.split("-", 1)[0]
+            require(
+                version.split()[1] == pinned,
+                f"{version} does not match pinned Rust {channel}. "
+                f"Put Rustup's {command} proxy first on PATH.",
+            )
+        print(f"  {version}")
+    for target in sorted(targets):
+        libdir = Path(
+            out("rustc", "--print", "target-libdir", "--target", target, cwd=directory, env=env, timeout=15)
+        )
+        require(
+            any(libdir.glob("libstd-*.rlib")),
+            f"effective Rust toolchain lacks {target}. Install it with rustup for {channel or 'the active toolchain'}.",
+        )
+        print(f"  Rust target {target} installed")
+
+
+def doctor_rust(file):
+    if file is None:
+        pin = Path.cwd() / "rust-toolchain.toml"
+        check_rust(Path.cwd(), pin.read_text() if pin.is_file() else None)
+        return
+    file = file.expanduser().resolve(strict=True)
+    rows = load(file.read_text(), base=file.parent)
+    pins = set()
+    for row in rows:
+        for arm in row["arms"].values():
+            repo = arm.get("source_repo", row["repository"])
+            source = Path(repo) if Path(repo).is_absolute() else store_path(paths.data_root(), repo)
+            rev = arm["revision"]
+            require(source.is_dir(), f"source {repo} is unavailable locally for the Rust check")
+            commit = git(source, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}")
+            spec = git(source, "ls-tree", "--name-only", commit, "--", "rust-toolchain.toml")
+            pins.add(git(source, "show", f"{commit}:rust-toolchain.toml") if spec else "")
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        pin = directory / "rust-toolchain.toml"
+        for config in sorted(pins):
+            if config:
+                pin.write_text(config)
+            check_rust(directory, config)
+
+
+def doctor(experiment_file=None):
     m = paths.machine
     file = paths.config_path()
     print("Machine configuration", file if file.exists() else "defaults and environment")
@@ -80,7 +138,8 @@ def doctor():
     source = m.data_dir / m.title_id
     title_data.read_settings(source)
     print("Title source", source)
-    print("Machine path checks passed")
+    doctor_rust(experiment_file)
+    print("Machine and Rust checks passed")
 
 
 def seed_command(args):
@@ -139,7 +198,7 @@ def main():
         if cmd != "validate":
             paths.machine = paths.load_machine()
         if cmd == "doctor":
-            doctor()
+            doctor(args.file)
             return 0
         if cmd == "seed":
             seed_command(args)

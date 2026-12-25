@@ -36,13 +36,13 @@ Point `paths.virage_tracks` at the mod pack's track directory, `paths.virage_mod
 The preparation DLL must support the runner's `PRBENCH_QUIET` and `PRBENCH_TIMEOUT` settings and emit ordered `pipeline_wait` and `pipeline_ready` events before and after every flight in both live warmup and validation. These events must certify a continuous interval with zero pending pipelines using fresh WinMac `WINMAC_PACE_32` telemetry. The CLI checks the selected DLL, settings, event order, and elapsed time. Missing or invalid evidence prevents measurement. A stock DLL that lacks these events cannot serve as the preparation DLL. The quiet interval is required and defaults to five seconds.
 
 ```sh
-winmac-pr-bench doctor
+winmac-pr-bench doctor ~/benchmarks/experiments.yaml
 winmac-pr-bench validate ~/benchmarks/experiments.yaml
 winmac-pr-bench plan ~/benchmarks/experiments.yaml
 winmac-pr-bench --queue QUEUE_ID resume
 ```
 
-[PREPARE.md](PREPARE.md) describes how to prepare PRs. [Examples](examples) cover explicit integrations, local revisions, custom workload settings and cache snapshots. `validate` is a schema check. `doctor` checks installed prerequisites without building or starting Wine. `plan` imports pinned Git objects and records source, tool and workload fingerprints without running a benchmark. `run FILE` combines planning and execution, using the current matching unstarted plan when available.
+[PREPARE.md](PREPARE.md) describes how to prepare PRs. [Examples](examples) cover explicit integrations, local revisions, custom workload settings and cache snapshots. `validate` is a schema check. `doctor FILE` checks installed prerequisites and the Rust toolchains selected by local pinned revisions without building or starting Wine. Use the Rustup proxies for Cargo and rustc. With no YAML, `doctor` checks the toolchain selected in the current directory. `plan` imports pinned Git objects and records source, tool and workload fingerprints without running a benchmark. `run FILE` combines planning and execution, using the current matching unstarted plan when available.
 
 Each experiment names a repository (a GitHub `owner/repo`, or a local path starting with `./`, `../`, `~/` or `/`) and explicit baseline and candidate revisions. PR rows require two full SHAs and preparation provenance. Experiment YAML paths resolve from the YAML file. Per-arm `source_repo` can name a different read-only Git source. Local changes must be committed before planning.
 

@@ -163,11 +163,15 @@ class Installed(unittest.TestCase):
             "file": 'case "$2" in *converter*) echo "Mach-O arm64";; *) echo "Mach-O x86_64";; esac',
             "codesign": "exit 0",
             "sysctl": 'case "$2" in hw.memsize) echo 34359738368;; *) echo "Fixture Silicon";; esac',
-            "cargo": "exit 99",
-            "rustc": "exit 99",
+            "cargo": 'test "$1" = --version && echo "cargo 1.98.1"',
+            "rustc": 'test "$1" = --version && echo "rustc 1.98.1" || printf "%s\\n" "$HOME/rust-lib/$4"',
             "x86_64-w64-mingw32-gcc": "exit 99",
         }.items():
             self.program(tools / name, body)
+        for target in ("x86_64-pc-windows-gnullvm", "x86_64-pc-windows-msvc"):
+            lib = self.home / "rust-lib" / target
+            lib.mkdir(parents=True)
+            (lib / "libstd-fixture.rlib").touch()
         self.environment = {
             "HOME": str(self.home),
             "PATH": os.pathsep.join((str(tools), "/usr/bin", "/bin", "/usr/sbin", "/sbin")),
@@ -526,6 +530,19 @@ experiments:
             [r["label"] for r in attempt["runs"] if not r["warm"] and r["valid"]],
             ["A1", "B1", "B2", "A2"],
         )
+
+    def test_doctor_checks_pinned_rust_from_an_unrelated_directory(self):
+        pin = self.source / "rust-toolchain.toml"
+        pin.write_text('[toolchain]\nchannel = "1.98.1"\ntargets = ["x86_64-pc-windows-msvc"]\n')
+        git(self.source, "add", pin.name)
+        git(self.source, "commit", "-qm", "pin Rust for doctor")
+        output = self.invoke(self.other, "doctor", self.config)
+        self.assertIn("rustc 1.98.1", output)
+        self.assertIn("Rust target x86_64-pc-windows-msvc installed", output)
+        (self.home / "rust-lib/x86_64-pc-windows-gnullvm/libstd-fixture.rlib").unlink()
+        output = self.invoke(self.other, "doctor", self.config, expected=2)
+        self.assertIn("effective Rust toolchain lacks x86_64-pc-windows-gnullvm", output)
+        self.assertFalse(self.data.exists())
 
     def test_machine_config(self):
         file = self.machine_file
