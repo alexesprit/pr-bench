@@ -17,7 +17,7 @@ from .progress import watch
 from .report import report
 from .resources import clean
 from .sizes import format_size
-from .state import Halt, Queue, create, exclusive, has_queue
+from .state import Halt, Queue, create, exclusive, has_queue, require_teardown
 from .timing import timed, totals
 
 
@@ -185,6 +185,7 @@ def main():
                 return execute(q, lease)
             if cmd == "clean":
                 if not args.dry_run:
+                    require_teardown(q)
                     idle()
                 for e in q.spec["experiments"]:
                     j = q.jobs[e["id"]]

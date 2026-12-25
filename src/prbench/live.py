@@ -1,6 +1,7 @@
 """Live boundary. Only the lab adapter can start flights."""
 
 import ctypes
+import os
 import re
 import shutil
 import signal
@@ -193,13 +194,50 @@ def scan(paths, offsets):
     return fault
 
 
-@contextmanager
-def monitor(proc):
-    # Losing visibility while a child may own the prefix must never enter cleanup.
-    try:
-        yield
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise Halt(f"monitor failed for pid {proc.pid}: {exc}") from exc
+def drain_group(pid):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        if time.monotonic() >= deadline:
+            raise Halt(f"process group {pid} survived adapter exit")
+        time.sleep(0.1)
+
+
+class ChildStop:
+    """Bounded escalation for a child started as its own session leader."""
+
+    def __init__(self):
+        self.stage = None
+        self.deadline = 0
+        self.forced = False
+
+    def advance(self, proc, now, *, graceful=False):
+        if now < self.deadline or proc.poll() is not None:
+            return
+        if self.stage is None and graceful:
+            proc.send_signal(signal.SIGINT)
+            self.stage, self.deadline = signal.SIGINT, now + 20
+            return
+        if self.stage == signal.SIGKILL:
+            raise Halt(f"teardown timed out for pid {proc.pid}")
+        sig = signal.SIGKILL if self.stage == signal.SIGTERM else signal.SIGTERM
+        try:
+            if os.getpgid(proc.pid) != proc.pid or os.getsid(proc.pid) != proc.pid:
+                raise Halt(f"cannot verify process group ownership for pid {proc.pid}")
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        self.forced = True
+        self.stage, self.deadline = sig, now + 2
+
+    def wait(self, proc):
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class Live:
@@ -211,6 +249,37 @@ class Live:
         self.power = None
         self.last = {}
         self.disk = {}
+        self.job_key = None
+
+    @contextmanager
+    def child_boundary(self, label):
+        """Persist the unverified boundary before launching, including on hard CLI exit."""
+        proof = {"state": "pending", "label": str(label)}
+        job = self.q.jobs[self.job_key] if self.job_key is not None else None
+
+        def persist():
+            if job is not None:
+                remaining = max(0, job.get("cooldown_until", 0) - time.time())
+                self.q.save(self.job_key, job["state"], job.get("step", ""), cooldown=remaining)
+
+        if job is not None:
+            job["teardown"] = proof
+            persist()
+        try:
+            if self.stopped:
+                proof["state"] = "verified"
+                raise KeyboardInterrupt
+            yield proof
+        except BaseException as exc:
+            if proof["state"] == "pending":
+                proof.update(state="unresolved", reason=str(exc) or type(exc).__name__)
+                persist()
+                raise Halt(f"unresolved teardown · {label} · {proof['reason']}") from exc
+            raise
+        finally:
+            if job is not None and proof["state"] == "verified":
+                job.pop("teardown", None)
+                persist()
 
     def check(self):
         if self.stopped:
@@ -266,7 +335,8 @@ class Live:
         offsets = {}
         start = time.monotonic()
         next_update = start + 30
-        sent = False
+        stop = ChildStop()
+        timed_out = False
         with log.open("xb") as f, log.with_suffix(".thermal").open("x") as readings:
 
             def sample():
@@ -276,17 +346,23 @@ class Live:
 
             if sample():
                 raise Halt("serious thermal pressure before launch")
-            proc = subprocess.Popen(
-                args,
-                cwd=a["tree"],
-                env=process_env(a, jobs),
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                pass_fds=(self.lease,),
-            )
-            self.last["pid"] = proc.pid
-            with monitor(proc):
+
+            def live_pass():
+                return dest and any(
+                    (dest / suffix).is_file() for suffix in ("run-meta.json", "warmup-1/run-meta.json")
+                )
+
+            with self.child_boundary(log) as proof:
+                proc = subprocess.Popen(
+                    args,
+                    cwd=a["tree"],
+                    env=process_env(a, jobs),
+                    stdout=f,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    pass_fds=(self.lease,),
+                )
+                self.last["pid"] = proc.pid
                 while proc.poll() is None:
                     self.q.check_lock(self.lease)
                     observed = scan(paths, offsets)
@@ -308,38 +384,39 @@ class Live:
                             flush=True,
                         )
                         next_update = now + 30
-                    if now - start > 7200:
-                        raise Halt(f"process timeout, inspect pid {proc.pid} before recovery")
+                    timed_out = now - start > 7200
                     # Give the runner watchdog time to save its diagnostic metadata.
-                    live_pass = dest and any(dest.rglob("run-meta.json"))
                     watchdog_expired = gpu_seen is not None and now - gpu_seen >= 30
-                    if dest and not sent and ((live_pass and (self.stopped or unsafe)) or watchdog_expired):
-                        proc.send_signal(signal.SIGINT)
-                        sent = True
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    if self.stopped or unsafe or timed_out or watchdog_expired:
+                        stop.advance(proc, now, graceful=bool(live_pass()))
+                    stop.wait(proc)
+                self.last["exit"] = proc.returncode
+                # A live runner can own a second session. Only its cooperative
+                # exit can account for that session after an interrupted flight.
+                if stop.forced and live_pass():
+                    raise Halt("forced live runner exit cannot verify its detached game session")
+                drain_group(proc.pid)
+                self.last["survivor_pids"] = survivor_pids(log) if dest else []
+                self.last["teardown"] = idle(proc.pid, a["game"], self.last["survivor_pids"])
+                proof["state"] = "verified"
                 observed = scan(paths, offsets)
                 if observed and UNSAFE.search(observed):
                     unsafe = unsafe or observed
                 else:
                     fault = fault or observed
-        self.last["exit"] = proc.returncode
         if unsafe or fault:
             self.last["fault"] = unsafe or fault
-        self.last["survivor_pids"] = survivor_pids(log) if dest else []
-        self.last["teardown"] = idle(proc.pid, a["game"], self.last["survivor_pids"])
         if unsafe:
             raise Halt(unsafe)
         if fault:
             if not dest:
                 raise Halt(fault)
             raise GPUFailure(fault)
-        if self.stopped and proc.returncode:
+        if self.stopped:
             raise KeyboardInterrupt
-        if not self.stopped:
-            self.check()
+        if timed_out:
+            raise Halt(f"process timeout for pid {proc.pid}")
+        self.check()
         return proc.returncode
 
     def verify_inputs(self, a):
@@ -491,6 +568,13 @@ raise SystemExit(0 if ok is True else 1)
         finally:
             if warm:
                 warm_phases(record, dest)
+                for phase, path in (
+                    ("warmup", dest / "warmup-1" / "winmac.log"),
+                    ("validation", dest / "winmac.log"),
+                ):
+                    if path.is_file():
+                        count = cache_stats.archive_failures(ANSI.sub("", path.read_text(errors="replace")))
+                        record.setdefault("archive_serialization_failures", {})[phase] = count
                 if (
                     not prewarmed
                     and self.last.get("teardown")

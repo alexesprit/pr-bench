@@ -15,7 +15,7 @@ from .failures import GPUFailure, RunnerFailure, diagnostic
 from .live import Live, idle
 from .progress import display
 from .report import analyze, complete, measured, report
-from .state import FINAL, Halt
+from .state import FINAL, Halt, require_teardown
 from .timing import timed, totals
 
 LAUNCH_RETRIES = {"camera", "cold", "cpu"}
@@ -284,7 +284,13 @@ def measure(q, e, attempt, live):
         except BaseException as exc:
             record["valid"] = False
             record["error"] = diagnostic(exc)
-            if warm and record.get("offline_valid") and not entry.get("offline"):
+            if (
+                warm
+                and record.get("offline_valid")
+                and not entry.get("offline")
+                and not live.stopped
+                and not any(record.get("archive_serialization_failures", {}).values())
+            ):
                 entry.update(
                     offline=record["prewarm_stats"],
                     ready=False,
@@ -421,6 +427,7 @@ def measure(q, e, attempt, live):
 def experiment(q, locked, live, retry):
     key = locked["id"]
     job = q.jobs[key]
+    live.job_key = key
     attempts = job["attempts"]
     if job.get("checkpoint", {}).get("retired"):
         job.pop("checkpoint", None)
@@ -579,6 +586,7 @@ def session(live):
 
 
 def execute(q, lease, retry=None):
+    require_teardown(q)
     if retry:
         require(retry in q.jobs, "unknown experiment")
         require(q.jobs[retry]["state"] != "skipped", "skipped experiment needs a new plan")

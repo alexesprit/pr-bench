@@ -21,6 +21,14 @@ from .timing import estimate
 FINAL = {"completed", "failed", "inconclusive", "skipped"}
 
 
+def require_teardown(q):
+    for job in q.jobs.values():
+        if proof := job.get("teardown"):
+            raise Halt(f"unresolved teardown · {proof['label']} · {proof.get('reason', proof['state'])}")
+        if re.search(r"process group .*survived adapter exit|monitor failed for pid", job.get("stop", "")):
+            raise Halt("unresolved teardown in legacy journal · inspect the recorded processes")
+
+
 def write(path, data):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
         f.write(data + "\n")

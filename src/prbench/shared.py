@@ -457,6 +457,7 @@ def evidence(q, producer, entry):
     data = json.loads(score.read_text())
     require(data["cache"]["warm"] and not data["cache"]["cold_reasons"], "shared preparation was cold")
     require(all(c["passed"] for c in entry["activation"]), "shared preparation failed activation")
+    cache_stats.verify_retained_writes(entry, q.folder / "raw" / producer)
 
 
 def restore_baseline(q, e, attempt, entry, fingerprint):

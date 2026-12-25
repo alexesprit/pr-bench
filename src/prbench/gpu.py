@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from .failures import ANSI, FAULT, GPU_FAULT, UNSAFE, Halt
-from .live import idle
+from .live import ChildStop, drain_group, idle
 from .plan import WINMAC_HELPERS, clean_env, digest
 from .title_data import windows
 
@@ -128,22 +128,50 @@ def kernel(start, token=None):
     return {"events": faults[:128], "count": len(faults), "probe_visible": visible}
 
 
-def build(root):
+def probe_command(live, args, root, env, log, timeout, record=None):
+    live.check()
+    idle()
+    with log.open("xb") as stream, live.child_boundary(log) as proof:
+        proc = subprocess.Popen(
+            args,
+            cwd=root,
+            env=env,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            pass_fds=(live.lease,),
+        )
+        if record is not None:
+            record["pid"] = proc.pid
+        deadline = time.monotonic() + timeout
+        stop = ChildStop()
+        while proc.poll() is None:
+            now = time.monotonic()
+            if live.stopped or now >= deadline:
+                stop.advance(proc, now)
+            stop.wait(proc)
+        drain_group(proc.pid)
+        teardown = idle(proc.pid)
+        if record is not None:
+            record.update(exit=proc.returncode, teardown=teardown)
+        proof["state"] = "verified"
+    if live.stopped:
+        raise KeyboardInterrupt
+    if stop.stage is not None:
+        raise Halt(f"{log.name} timed out")
+    return proc.returncode
+
+
+def build(root, live):
     dll = root / "x86_64-windows/prbench.dll"
     lib = root / "x86_64-unix/prbench.so"
     exe = root / "probe.exe"
     dll.parent.mkdir()
     lib.parent.mkdir()
-    with (root / "compiler.log").open("xb") as log:
-        subprocess.run(
-            ["bash", WINMAC_HELPERS / "build-probe.bash"],
-            cwd=root,
-            env=clean_env(),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            timeout=90,
-            check=True,
-        )
+    args = ["bash", WINMAC_HELPERS / "build-probe.bash"]
+    rc = probe_command(live, args, root, clean_env(), root / "compiler.log", 90)
+    if rc:
+        raise subprocess.CalledProcessError(rc, args)
     return exe, dll, lib
 
 
@@ -154,7 +182,7 @@ def probe(live, arm, root, event):
         raise Halt("unsafe probe path")
     root.mkdir()
     event["probe_dir"] = str(root)
-    exe, dll, lib = build(root)
+    exe, dll, lib = build(root, live)
     token = f"{secrets.randbits(63) + 1:x}"
     wine = arm["env"]["WINE"]
     # Exercise Wine's PE -> Unix dispatcher. Keep all probe writes private.
@@ -166,26 +194,7 @@ def probe(live, arm, root, event):
         "WINEDLLOVERRIDES": "mscoree,mshtml=;winedbg.exe=d",
     }
     event.update(wine=wine, token=token, binaries={p.name: digest(p) for p in (exe, dll, lib)})
-    live.check()
-    idle()
-    with (root / "probe.log").open("xb") as log:
-        proc = subprocess.Popen(
-            [wine, exe, windows(dll), token],
-            cwd=root,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        event["pid"] = proc.pid
-        try:
-            event["exit"] = proc.wait(timeout=60)
-        except subprocess.TimeoutExpired as exc:
-            proc.terminate()
-            proc.wait(timeout=10)
-            raise Halt("Wine/Metal 4 probe timed out") from exc
-        finally:
-            event["teardown"] = idle(proc.pid)
+    probe_command(live, [wine, exe, windows(dll), token], root, env, root / "probe.log", 60, event)
     text = (root / "probe.log").read_text(errors="replace")
     if event["exit"] or FAULT.search(text) or f"wine-metal4 completed {token}" not in text.splitlines():
         raise Halt("Wine/Metal 4 readback failed")

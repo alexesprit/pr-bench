@@ -98,72 +98,74 @@ def compile_pair(runner, e, raw, attempt):
     start = time.monotonic()
     heartbeat = 30
     failure = None
-    try:
-        with (raw / "cargo.thermal").open("x") as readings:
-            while True:
-                runner.q.check_lock(runner.lease)
-                level = live.thermal()
-                print(time.time(), level, file=readings, flush=True)
-                fault = live.scan(logs.values(), offsets)
-                if level >= 2 or fault:
-                    raise Halt(fault or "serious thermal pressure during compilation")
-                if runner.stopped:
-                    raise KeyboardInterrupt
-                elapsed = time.monotonic() - start
-                if elapsed > 7200:
-                    raise Halt("parallel compilation timeout")
-                if not processes:
-                    for k, arm in tasks.items():
-                        env = live.process_env(build_arm(arm)) | {"CARGO_BUILD_JOBS": str(jobs)}
-                        with logs[k].open("xb") as log:
-                            proc = subprocess.Popen(
-                                [
-                                    "bash",
-                                    COMPILE,
-                                    "native" if k.endswith("-native") else "windows",
-                                    arm["revision"],
-                                ],
-                                cwd=arm["tree"],
-                                env=env,
-                                stdout=log,
-                                stderr=subprocess.STDOUT,
-                                pass_fds=(runner.lease,),
-                                start_new_session=True,
-                            )
-                            processes[k] = proc
-                            records[k] = {"pid": proc.pid, "jobs": jobs, "log": str(logs[k])}
-                    runner.q.save(e["id"], "building", stage)
-                running = []
-                finished = False
-                for k, proc in processes.items():
-                    if proc.poll() is None:
-                        running.append(k)
-                    elif "exit" not in records[k]:
-                        finished = True
-                        records[k].update(exit=proc.returncode, seconds=elapsed)
-                        if proc.returncode and failure is None:
-                            failure = k
-                if failure or not running:
-                    break
-                if finished:
-                    runner.q.save(e["id"], "building", stage)
-                if not runner.q.refresh and elapsed >= heartbeat:
-                    print(
-                        f"Compiling {'+'.join(running)} · {jobs} jobs per process · {elapsed:.0f}s",
-                        flush=True,
-                    )
-                    heartbeat += 30
-                try:
-                    processes[running[0]].wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-    finally:
-        reap(processes)
-        for k, proc in processes.items():
-            if "exit" not in records[k]:
-                records[k].update(exit=proc.returncode, seconds=time.monotonic() - start, cancelled=True)
-        if fault := live.scan(logs.values(), offsets):
-            raise Halt(fault)
+    with runner.child_boundary(raw / "cargo.thermal") as proof:
+        try:
+            with (raw / "cargo.thermal").open("x") as readings:
+                while True:
+                    runner.q.check_lock(runner.lease)
+                    level = live.thermal()
+                    print(time.time(), level, file=readings, flush=True)
+                    fault = live.scan(logs.values(), offsets)
+                    if level >= 2 or fault:
+                        raise Halt(fault or "serious thermal pressure during compilation")
+                    if runner.stopped:
+                        raise KeyboardInterrupt
+                    elapsed = time.monotonic() - start
+                    if elapsed > 7200:
+                        raise Halt("parallel compilation timeout")
+                    if not processes:
+                        for k, arm in tasks.items():
+                            env = live.process_env(build_arm(arm)) | {"CARGO_BUILD_JOBS": str(jobs)}
+                            with logs[k].open("xb") as log:
+                                proc = subprocess.Popen(
+                                    [
+                                        "bash",
+                                        COMPILE,
+                                        "native" if k.endswith("-native") else "windows",
+                                        arm["revision"],
+                                    ],
+                                    cwd=arm["tree"],
+                                    env=env,
+                                    stdout=log,
+                                    stderr=subprocess.STDOUT,
+                                    pass_fds=(runner.lease,),
+                                    start_new_session=True,
+                                )
+                                processes[k] = proc
+                                records[k] = {"pid": proc.pid, "jobs": jobs, "log": str(logs[k])}
+                        runner.q.save(e["id"], "building", stage)
+                    running = []
+                    finished = False
+                    for k, proc in processes.items():
+                        if proc.poll() is None:
+                            running.append(k)
+                        elif "exit" not in records[k]:
+                            finished = True
+                            records[k].update(exit=proc.returncode, seconds=elapsed)
+                            if proc.returncode and failure is None:
+                                failure = k
+                    if failure or not running:
+                        break
+                    if finished:
+                        runner.q.save(e["id"], "building", stage)
+                    if not runner.q.refresh and elapsed >= heartbeat:
+                        print(
+                            f"Compiling {'+'.join(running)} · {jobs} jobs per process · {elapsed:.0f}s",
+                            flush=True,
+                        )
+                        heartbeat += 30
+                    try:
+                        processes[running[0]].wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            reap(processes)
+            proof["state"] = "verified"
+            for k, proc in processes.items():
+                if "exit" not in records[k]:
+                    records[k].update(exit=proc.returncode, seconds=time.monotonic() - start, cancelled=True)
+            if fault := live.scan(logs.values(), offsets):
+                raise Halt(fault)
     runner.check()
     if failure:
         runner.last = records[failure]

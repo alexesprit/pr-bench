@@ -378,7 +378,9 @@ def report(q):
                 " → ".join("`" + arm.get("revision", "unresolved") + "`" for arm in e["arms"].values()) + "\n"
             )
             summary.extend("- " + details(f).replace("\n", " ") for f in issues)
-        if job.get("stop"):
+        if proof := job.get("teardown"):
+            summary.append("\n**Teardown unverified** · " + short(proof.get("reason", proof["label"])))
+        elif job.get("stop"):
             summary.append("\n**Queue stopped** · " + short(job["stop"]))
         summary.extend(recovery)
         attempts = job["attempts"]

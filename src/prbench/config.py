@@ -83,6 +83,7 @@ WORKLOAD = {
     "WINMAC_METAL_DRAWABLE",
     "WINMAC_VIRTUAL_4K_UI",
     "WINMAC_METAL4_CMD",
+    "WINMAC_METAL_MTL4_COMPILER",
     "WINMAC_RAY_QUERIES",
     "WINMAC_RAY_EMPTY_PROGRAMS",
     "WINMAC_LIVE_BUDGET",
@@ -116,6 +117,8 @@ def validate_workload(env):
         "WINMAC_METALFX_FG": ("0", "1"),
         "RAYS": ("0", "1", "compute"),
         "WINMAC_METAL_DISPLAY_SYNC": ("0", "1"),
+        "WINMAC_METAL4_CMD": ("0", "1"),
+        "WINMAC_METAL_MTL4_COMPILER": ("0", "1"),
         "WINMAC_FSR4": ("0", "1", "412"),
     }.items():
         require(k not in env or env[k] in values, f"invalid {k}")

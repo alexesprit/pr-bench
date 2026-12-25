@@ -7,6 +7,7 @@ from . import checkpoints, gpu, plan, resources
 from .config import require
 from .failures import GPU_FAULT, UNSAFE, Halt, RunnerFailure
 from .live import Live
+from .state import require_teardown
 
 
 def new_event(q, e, a, record, confirmation):
@@ -79,6 +80,7 @@ def recover(q, e, a, live):
 
 def authorize(q, key, lease, check, *, accept_cli_update=False):
     """Recheck current preparation without changing the locked plan."""
+    require_teardown(q)
     require(key in q.jobs, "unknown experiment")
     e = next(e for e in q.spec["experiments"] if e["id"] == key)
     job = q.jobs[key]

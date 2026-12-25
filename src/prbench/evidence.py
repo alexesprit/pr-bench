@@ -8,7 +8,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from . import paths, pipelines
+from . import cache_stats, paths, pipelines
 from .config import require
 from .failures import ANSI, RunnerFailure
 from .revisions import git, out
@@ -118,8 +118,6 @@ def workload(e, a, meta, log, warm, record):
         "MetalFX Frame Interpolation enabled" if fg else "frame generation not asked for",
         "rosetta=true" if a["runtime"] == "rosetta" else "rosetta=false",
     ]
-    if env.get("WINMAC_METAL4_CMD") == "1":
-        expected.append("Metal 4 command path active")
     if env.get("WINMAC_VIRTUAL_4K_UI") == "1":
         expected.append("virtual 3840x2160 UI scaled to " + env.get("WINMAC_OUTPUT", ""))
     if env.get("WINMAC_UPSCALER") == "metalfx" and env.get("WINMAC_FSR4", "0") == "0":
@@ -222,6 +220,24 @@ def flights(e, dest, data, metrics):
     return zones
 
 
+def metal_cache(log, env, phase, record):
+    """Read the bridge's archive record independently of the command backend."""
+    cache_stats.verify_archive_writes(log, phase, record)
+    rows = cache_stats.ARCHIVE_READ.findall(log)
+    require(rows, f"{phase} missing Metal archive read evidence")
+    path, compiler, count = rows[-1]
+    path, compiler = path.strip(), compiler.strip()
+    require(compiler in {"metal3", "metal4"}, f"{phase} unknown Metal compiler {compiler}")
+    cache_stats.verify_compiler(env, compiler, phase)
+    metal4 = "Metal 4 command path active" in log
+    command = env.get("WINMAC_METAL4_CMD")
+    require(
+        command not in {"0", "1"} or metal4 == (command == "1"),
+        f"{phase} Metal command backend mismatch (expected Metal {'4' if command == '1' else '3'})",
+    )
+    return {"metal_cache_path": path, "compiler": compiler, "shards_read": int(count)}
+
+
 def evaluate(e, arm, dest, warm, record):
     data = json.loads(out(sys.executable, paths.machine.scorer, "--json", dest, cwd=dest))
     write(dest / "score.json", json.dumps(data, indent=2, allow_nan=False))
@@ -233,6 +249,12 @@ def evaluate(e, arm, dest, warm, record):
         raise Halt("GPU errors in score")
     require(not data["errors"] and not record["abort"] and overall["gpu_errors"] == 0, "runner aborted")
     log = ANSI.sub("", (dest / "winmac.log").read_text(errors="replace"))
+    phase = "validation" if warm else "scored"
+    archive = metal_cache(log, arm["env"], phase, record)
+    for field, value in archive.items():
+        require(cache.get(field) in (None, value), f"{phase} scorer Metal archive mismatch · {field}")
+    cache.update(archive)
+    write(dest / "score.json", json.dumps(data, indent=2, allow_nan=False))
     workload(e, arm, meta, log, warm, record)
     if warm:
         folder = dest / "warmup-1"
@@ -242,6 +264,15 @@ def evaluate(e, arm, dest, warm, record):
             "warmup data directory mismatch",
         )
         warm_log = ANSI.sub("", (folder / "winmac.log").read_text(errors="replace"))
+        metal_cache(warm_log, arm["env"], "warmup", record)
+        require(
+            all(
+                warm_meta["env_overrides"].get(k) == arm["env"][k]
+                for k in ("WINMAC_METAL_MTL4_COMPILER", "WINMAC_METAL4_CMD")
+                if k in arm["env"]
+            ),
+            "warmup Metal backend override mismatch",
+        )
         if problem := verify_settings(arm["env"], warm_log, record, "warmup"):
             raise ValueError(problem)
     metrics = [
@@ -262,11 +293,6 @@ def evaluate(e, arm, dest, warm, record):
     require(
         cache["warm"]
         and not cache["cold_reasons"]
-        and cache["compiler"]
-        and (
-            arm["env"].get("WINMAC_METAL_MTL4_COMPILER", arm["env"].get("WINMAC_METAL4_CMD")) != "1"
-            or cache["compiler"] == "metal4"
-        )
         and cache["shards_read"]
         and cache["ir_hits"]
         and cache["ir_misses_total"] is not None

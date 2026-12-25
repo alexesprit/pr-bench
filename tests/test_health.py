@@ -115,6 +115,7 @@ class Health(unittest.TestCase):
                 patch.object(monitor, "check"),
                 patch("prbench.live.thermal", return_value=0),
                 patch("prbench.live.subprocess.Popen", return_value=runner),
+                patch("prbench.live.drain_group"),
                 self.assertRaises(GPUFailure),
             ):
                 monitor.process(

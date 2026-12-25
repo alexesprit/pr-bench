@@ -195,6 +195,7 @@ def restore(q, job, e, a, live, *, inspect=False):
         )
         if not entry.get("offline") or not entry.get("warmup") or not entry.get("settings"):
             raise Halt("incomplete preparation evidence")
+        cache_stats.verify_retained_writes(entry, q.folder / "raw" / e["id"])
         ready.add(k)
         notes.append(f"{k} reused shader prewarm, live warmup, cache and settings checks")
     return ready

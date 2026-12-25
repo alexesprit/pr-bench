@@ -589,6 +589,22 @@ class Bench(unittest.TestCase):
         execute.execute(state.Queue(), self.lease)
         self.assertEqual(before, self.calls)
 
+    def test_unverified_child_boundary_blocks_resume_and_retry(self):
+        q = state.create(self.config({"pr": 1}, EXPLICIT))
+        runner = live.Live(q, self.lease)
+        runner.job_key = "pr-1"
+        q.save("pr-1", "building", "A")
+        with self.assertRaisesRegex(state.Halt, "unresolved teardown"), runner.child_boundary("A-build.log"):
+            pending = state.Queue(q.folder.name)
+            self.assertEqual(pending.jobs["pr-1"]["teardown"]["state"], "pending")
+            raise OSError("process inventory unavailable")
+        saved = state.Queue(q.folder.name)
+        self.assertEqual(saved.jobs["pr-1"]["teardown"]["state"], "unresolved")
+        for retry in (None, "flags"):
+            with self.assertRaisesRegex(state.Halt, "unresolved teardown"):
+                execute.execute(saved, self.lease, retry)
+        self.assertFalse(self.calls)
+
     def test_activation(self):
         q = state.create(self.config({"pr": 1, "candidate": {"checks": [{"log": "feature enabled"}]}}))
         execute.execute(q, self.lease)
