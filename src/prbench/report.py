@@ -6,7 +6,7 @@ from pathlib import Path
 from statistics import fmean
 
 from . import cache_stats
-from .config import require
+from .config import describe_deviation, require
 from .failures import details
 from .sizes import format_size
 from .state import write
@@ -263,7 +263,8 @@ def attempt_lines(a, index, key):
                 check = c["check"]
                 name = next(check[k] for k in ("setting", "log", "counter") if k in check)
                 lines.append(
-                    f"- {r['label']} {'passed' if c['passed'] else 'failed'} `{short(name)}` · {short(c['observed'])}"
+                    f"- {r['label']} {'passed' if c['passed'] else 'failed'} `{short(name)}` · "
+                    f"{short(c['observed'])} · source {c.get('source', 'legacy evidence')}"
                 )
     table = a.get("comparison", {}).get("overall", {})
     if table:
@@ -364,6 +365,17 @@ def report(q):
     ]
     counts = Counter(q.display_state(key) for key in q.jobs)
     summary.append("\n" + " · ".join(f"{n} {state}" for state, n in counts.items()))
+    deviations = q.deviations
+    approval = q.deviations_accepted if deviations else None
+    if deviations:
+        summary.extend(
+            [
+                "\n## Configuration deviations\n",
+                "Accepted for this lock." if approval else "Approval required for this lock.",
+                "",
+                *("- " + describe_deviation(change) for change in deviations),
+            ]
+        )
     groups = {}
     for e in q.spec["experiments"]:
         key = e["id"]
@@ -438,7 +450,7 @@ def report(q):
             *workload(e, latest),
         ]
         if "original_head" in pull:
-            lines.extend(["", "<details>", "<summary>Effective runtime flags for both arms</summary>", ""])
+            lines.extend(["", "<details>", "<summary>Requested launch flags for both arms</summary>", ""])
             for side, arm in e["arms"].items():
                 flags = {
                     k: v
@@ -458,6 +470,17 @@ def report(q):
                 lines.extend(
                     [f"**Arm {side}**", "", "```json", json.dumps(flags, indent=2, sort_keys=True), "```", ""]
                 )
+                if preset := arm.get("preset"):
+                    lines.extend(
+                        [
+                            f"Defaults supplied by preset `{preset['name']}` · SHA-256 `{preset['sha256']}`",
+                            "",
+                            "```json",
+                            json.dumps(preset["workload_defaults"], indent=2, sort_keys=True),
+                            "```",
+                            "",
+                        ]
+                    )
             lines.extend(["</details>", ""])
         lines.extend("\n" + e[k] for k in ("notes", "limitations") if e.get(k))
         lines += [
@@ -480,6 +503,7 @@ def report(q):
         json.dumps(
             {
                 "plan": q.spec,
+                "configuration_approval": {"accepted": approval, "lock_sha256": q.lock_sha},
                 "jobs": q.jobs,
                 "outcomes": {key: q.display_state(key) for key in q.jobs},
                 "gpu_by_arm": {key: gpu_by_arm(job) for key, job in q.jobs.items()},

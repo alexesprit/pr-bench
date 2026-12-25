@@ -11,14 +11,14 @@ from pathlib import Path
 import yaml
 
 from . import paths, queue_results, recovery, seeds, shared, title_data
-from .config import cache_policy, load, require
+from .config import cache_policy, describe_deviation, require
 from .execute import execute
 from .live import idle
-from .plan import clean_env, prerequisites
+from .plan import clean_env, inspect_presets, prerequisites
 from .progress import watch
 from .report import report
 from .resources import clean
-from .revisions import git, out, store_path
+from .revisions import git, offline_revision, out
 from .sizes import format_size
 from .state import Halt, Queue, create, exclusive, has_queue, require_teardown
 from .timing import timed, totals
@@ -39,13 +39,20 @@ def parse():
     ):
         s = sub.add_parser(name, help=description, description=description)
         s.add_argument("file", type=Path, help="YAML with explicit baseline and candidate revisions")
+        if name == "run":
+            deviation_option(s)
     sub.add_parser("status").add_argument(
         "--watch", action="store_true", help="follow this queue every second until it stops"
     )
     for name in ("resume", "report"):
-        sub.add_parser(name)
-    sub.add_parser("retry").add_argument("experiment")
+        parser = sub.add_parser(name)
+        if name == "resume":
+            deviation_option(parser)
+    retry = sub.add_parser("retry")
+    retry.add_argument("experiment")
+    deviation_option(retry)
     recover = sub.add_parser("recover", help="revalidate a stopped GPU experiment and restart the sequence")
+    deviation_option(recover)
     recover.add_argument("experiment")
     recover.add_argument(
         "--check", action="store_true", help="audit retained preparation without Wine or gameplay"
@@ -93,6 +100,41 @@ def parse():
     return args
 
 
+def deviation_option(parser):
+    parser.add_argument(
+        "--accept-deviations", action="store_true", help="approve deviations for the selected lock"
+    )
+
+
+def warn_deviations(changes):
+    for change in changes:
+        print("Configuration warning · " + describe_deviation(change), file=sys.stderr)
+
+
+def confirm_deviations(q, args):
+    warn_deviations(q.deviations)
+    if not args.accept_deviations:
+        require(
+            sys.stdin.isatty(),
+            "configuration approval required. Review the lock and use --accept-deviations.",
+        )
+        try:
+            answer = input(f"Accept these deviations for queue {q.folder.name}? [y/N] ")
+        except EOFError:
+            answer = ""
+        require(answer.strip().lower() in {"y", "yes"}, "configuration deviations were not accepted")
+
+
+def start_queue(q, args, lease, retry=None, *, recovery_confirmed=False):
+    def approve():
+        if not recovery_confirmed:
+            confirm_deviations(q, args)
+        q.accept_deviations(lease)
+
+    pending = q.deviations and not q.deviations_accepted
+    return execute(q, lease, retry, approve=approve if pending else None)
+
+
 def check_rust(directory, config=None):
     toolchain = tomllib.loads(config)["toolchain"] if config else {}
     channel = toolchain.get("channel", "")
@@ -119,21 +161,28 @@ def check_rust(directory, config=None):
         print(f"  Rust target {target} installed")
 
 
-def doctor_rust(file):
-    if file is None:
+def local_preset_deviations(rows):
+    for row in rows:
+        if not any(arm["inputs"].get("WINMAC_SET") for arm in row["arms"].values()):
+            continue
+        sources = {}
+        for side, arm in row["arms"].items():
+            if arm["inputs"].get("WINMAC_SET"):
+                repo = arm.get("source_repo", row["repository"])
+                sources[side] = offline_revision(paths.data_root(), repo, arm["revision"])
+        yield from inspect_presets(row, sources)
+
+
+def doctor_rust(rows):
+    if rows is None:
         pin = Path.cwd() / "rust-toolchain.toml"
         check_rust(Path.cwd(), pin.read_text() if pin.is_file() else None)
         return
-    file = file.expanduser().resolve(strict=True)
-    rows = load(file.read_text(), base=file.parent)
     pins = set()
     for row in rows:
         for arm in row["arms"].values():
             repo = arm.get("source_repo", row["repository"])
-            source = Path(repo) if Path(repo).is_absolute() else store_path(paths.data_root(), repo)
-            rev = arm["revision"]
-            require(source.is_dir(), f"source {repo} is unavailable locally for the Rust check")
-            commit = git(source, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}")
+            source, commit = offline_revision(paths.data_root(), repo, arm["revision"])
             spec = git(source, "ls-tree", "--name-only", commit, "--", "rust-toolchain.toml")
             pins.add(git(source, "show", f"{commit}:rust-toolchain.toml") if spec else "")
     with tempfile.TemporaryDirectory() as scratch:
@@ -147,11 +196,15 @@ def doctor_rust(file):
 
 def doctor(experiment_file=None):
     m = paths.machine
+    rows = m.experiments(experiment_file) if experiment_file else None
+    warn_deviations(local_preset_deviations(rows or ()))
+    for row in rows or ():
+        warn_deviations(row["configuration"]["deviations"])
     file = paths.config_path()
     print("Machine configuration", file if file.exists() else "defaults and environment")
     for key, value in m.snapshot().items():
         print(f"  {key} = {value if value is not None else 'auto'}")
-    prerequisites()
+    prerequisites(rows or ())
     for root in (m.application_dir, m.cache_dir, paths.lease_path().parent):
         parent = root
         while not parent.exists():
@@ -160,7 +213,7 @@ def doctor(experiment_file=None):
     source = m.data_dir / m.title_id
     title_data.read_settings(source)
     print("Title source", source)
-    doctor_rust(experiment_file)
+    doctor_rust(rows)
     print("Machine and Rust checks passed")
 
 
@@ -217,8 +270,7 @@ def main():
     cmd = args.command
     previous = paths.machine
     try:
-        if cmd != "validate":
-            paths.machine = paths.load_machine()
+        paths.machine = paths.load_machine(policy=cmd in ("validate", "doctor", "plan", "run"))
         if cmd == "doctor":
             doctor(args.file)
             return 0
@@ -227,9 +279,9 @@ def main():
             return 0
         if cmd in ("validate", "plan", "run"):
             require(not args.queue, "use resume with --queue")
-            file = args.file.expanduser().resolve(strict=True)
-            rows = load(file.read_text(), base=file.parent)
+            rows = paths.machine.experiments(args.file)
             if cmd == "validate":
+                list(local_preset_deviations(rows))
                 print(f"Valid configuration, {len(rows)} experiments")
                 return 0
         if cmd == "status":
@@ -265,13 +317,19 @@ def main():
             if cmd != "report":
                 paths.check_plan(q.spec)
             if cmd == "recover":
+                pending = not args.check and q.deviations and not q.deviations_accepted
                 recovery.authorize(
-                    q, args.experiment, lease, args.check, accept_cli_update=args.accept_cli_update
+                    q,
+                    args.experiment,
+                    lease,
+                    args.check,
+                    accept_cli_update=args.accept_cli_update,
+                    confirm=(lambda: confirm_deviations(q, args)) if pending else None,
                 )
                 if args.check:
                     print("Offline audit only · Wine / Metal 4 health check still required")
                     return 0
-                return execute(q, lease)
+                return start_queue(q, args, lease, recovery_confirmed=bool(pending))
             if cmd == "clean":
                 if not args.dry_run:
                     require_teardown(q)
@@ -316,8 +374,8 @@ def main():
                 row = next(row for row in q.config if row["id"] == args.experiment)
                 q = create([row])
                 print("New one-experiment plan", q.folder, flush=True)
-                return execute(q, lease)
-            return execute(q, lease, getattr(args, "experiment", None))
+                return start_queue(q, args, lease)
+            return start_queue(q, args, lease, getattr(args, "experiment", None))
     except KeyboardInterrupt:
         print(
             "Stopped watching." if cmd == "status" else "Interrupted. Use resume to continue.",

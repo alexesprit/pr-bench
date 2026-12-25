@@ -1,7 +1,6 @@
 """Read existing WinMac counters without interpreting shader keys."""
 
 import re
-from pathlib import Path
 
 from .config import require
 from .failures import ANSI
@@ -31,18 +30,6 @@ def verify_archive_writes(log, phase, record):
     failures = archive_failures(log)
     record.setdefault("archive_serialization_failures", {})[phase] = failures
     require(not failures, f"{phase} Metal archive serialization failed ({failures} failures)")
-
-
-def verify_retained_writes(entry, raw):
-    for phase, log in (
-        ("validation", Path(entry["validated"]) / "winmac.log"),
-        ("warmup", Path(entry["warmup"]) / "warmup-1" / "winmac.log"),
-    ):
-        require(
-            log.is_relative_to(raw) and log.resolve() == log and log.is_file(),
-            f"missing or foreign retained {phase} Metal log",
-        )
-        verify_archive_writes(ANSI.sub("", log.read_text(errors="replace")), phase, {})
 
 
 def verify_compiler(env, observed, phase):

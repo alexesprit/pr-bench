@@ -199,10 +199,11 @@ def fake_runner(args, a, dest, mode, jobs=None):
     )
     if mode == "drift":
         drawable = "800x600"
+    workload = a.get("workload", {}) | env
     log = f"""console        Xbox Series {opt("console")[-1].upper()}
 Metal 4 command path active
-virtual 3840x2160 UI scaled to {env["WINMAC_OUTPUT"]}
-MetalFX temporal scaler {env.get("WINMAC_RENDER_SIZE", "1472x828")} -> {env["WINMAC_OUTPUT"]}
+virtual 3840x2160 UI scaled to {workload["WINMAC_OUTPUT"]}
+MetalFX temporal scaler {workload.get("WINMAC_RENDER_SIZE", "1472x828")} -> {workload["WINMAC_OUTPUT"]}
 frame-rate limit fps={env.get("WINMAC_FRAME_RATE", "60")}
 selected lighting: hardware
 {"frame generation not asked for" if opt("fg") == "0" else "MetalFX Frame Interpolation enabled"}
@@ -222,11 +223,17 @@ winmac_gpu::shader_cache: shader cache dir={root}/shaders
         log = log.replace("fps=", "\x1b[3mfps\x1b[0m=").replace("drawable=", "drawable\x1b[0m=")
     if mode == "wrong-settings":
         log = log.replace("limit fps=120", "limit fps=30").replace("3440x1876", "4484x2464")
+    if mode == "compiler-drift":
+        log = log.replace("compiler=metal4", "compiler=metal3")
+    if mode == "command-drift":
+        log = log.replace("Metal 4 command path active\n", "")
     (settings,) = (Path(opt("repo")).parent / "data").glob("*/settings.ini")
     log += f"settings       {env['WINMAC_DATA_DIR']}\\{settings.parent.name}\\settings.ini: 1 of 44 options set: motion_blur=off\n"
     if warm:
         (dest / "warmup-1/run-meta.json").write_text(json.dumps(meta))
         initial = log.replace("limit fps=120", "limit fps=30") if mode == "warm-cap" else log
+        if mode == "no-compiler":
+            initial = "\n".join(line for line in initial.splitlines() if "compiler=metal4" not in line) + "\n"
         (dest / "warmup-1/winmac.log").write_text(initial)
     if mode == "shared-settings":
         log = log.replace(env["WINMAC_DATA_DIR"], "Z:\\daily")
@@ -1115,6 +1122,87 @@ class Bench(unittest.TestCase):
         error = q.jobs["pr-1"]["attempts"][0]["error"]
         for evidence in ("30", "120", "3440x1876", "4484x2464"):
             self.assertIn(evidence, error)
+
+    def test_required_compiler_evidence_blocks_scoring(self):
+        q = state.create(self.config(EXPLICIT, {"pr": 1}))
+        self.mode["flags", "A-prep1"] = "compiler-drift"
+        self.mode["pr-1", "A-prep1"] = "no-compiler"
+        execute.execute(q, self.lease)
+        self.assertIn("Metal compiler mismatch", q.jobs["flags"]["attempts"][0]["error"])
+        self.assertIn("missing Metal archive read evidence", q.jobs["pr-1"]["attempts"][0]["error"])
+        self.assertNotIn("A1", self.calls)
+
+    def test_preset_workload_controls_compiler_and_geometry(self):
+        path = self.repo / "tools/macos/sets/setup.txt"
+        path.parent.mkdir(parents=True)
+        path.write_text("WINMAC_METAL_MTL4_COMPILER=1\nWINMAC_OUTPUT=1920x1080\n")
+        git(self.repo, "add", str(path))
+        base = self.commit("preset-base")
+        path.write_text("WINMAC_METAL_MTL4_COMPILER=1\nWINMAC_OUTPUT=2560x1440\n")
+        git(self.repo, "add", str(path))
+        candidate = self.commit("preset-candidate")
+        rows = self.config(
+            EXPLICIT | {"baseline": {"revision": base}, "candidate": {"revision": candidate}},
+            profile="explicit",
+            env={"WINMAC_SET": "setup"},
+        )
+        q = state.create(rows)
+        a = q.spec["experiments"][0]["arms"]["A"]
+        self.assertNotIn("WINMAC_METAL_MTL4_COMPILER", a["env"])
+        self.assertEqual(a["workload"]["WINMAC_METAL_MTL4_COMPILER"], "1")
+        self.mode["A-prep1"] = "compiler-drift"
+        execute.execute(q, self.lease)
+        self.assertIn("Metal compiler mismatch", q.jobs["flags"]["attempts"][0]["error"])
+        self.assertNotIn("A1", self.calls)
+        self.mode.clear()
+        q = state.create(rows)
+        self.assertEqual(execute.execute(q, self.lease, approve=lambda: q.accept_deviations(self.lease)), 0)
+        self.assertTrue(q.deviations_accepted)
+        attempt = q.jobs["flags"]["attempts"][-1]
+        self.assertEqual(attempt["geometry"]["A"]["output"], "1920x1080")
+        self.assertEqual(attempt["geometry"]["B"]["output"], "2560x1440")
+
+    def test_implicit_metal_backend_drift_rejects_scored_launch(self):
+        q = state.create(self.config(EXPLICIT, profile="explicit", env={"WINMAC_OUTPUT": "1920x1080"}))
+        self.mode["A1"] = "command-drift"
+        execute.execute(q, self.lease)
+        self.assertIn("scored Metal workload changed", q.jobs["flags"]["attempts"][0]["error"])
+        self.assertNotIn("B1", self.calls)
+
+    def test_undeclared_metal_difference_blocks_both_arms_before_scoring(self):
+        for drift in ("compiler-drift", "command-drift"):
+            with self.subTest(drift=drift):
+                self.calls.clear()
+                q = state.create(
+                    self.config(EXPLICIT, profile="explicit", env={"WINMAC_OUTPUT": "1920x1080"})
+                )
+                self.mode["B-prep1"] = drift
+                execute.execute(q, self.lease)
+                self.assertIn(
+                    "undeclared A/B Metal workload difference", q.jobs["flags"]["attempts"][0]["error"]
+                )
+                self.assertNotIn("A1", self.calls)
+
+    def test_declared_metal_difference_passes_cross_arm_check(self):
+        explicit = EXPLICIT | {"candidate": {"revision": "main", "env": {"WINMAC_METAL_MTL4_COMPILER": "0"}}}
+        q = state.create(self.config(explicit))
+        for label in ("B-prep1", "B1", "B2"):
+            self.mode[label] = "compiler-drift"
+        self.assertEqual(execute.execute(q, self.lease), 0)
+        self.assertEqual(q.jobs["flags"]["state"], "completed")
+
+    def test_retained_warmup_backend_is_rechecked(self):
+        q = state.create(self.config(EXPLICIT))
+        self.mode["B-prep1"] = "stop"
+        with self.assertRaises(KeyboardInterrupt):
+            execute.execute(q, self.lease)
+        prep = q.jobs["flags"]["checkpoint"]["arms"]["A"]["warmup"]
+        log = Path(prep) / "warmup-1/winmac.log"
+        log.write_text(log.read_text().replace("Metal 4 command path active", "marker removed"))
+        self.mode.clear()
+        with self.assertRaisesRegex(state.Halt, "warmup Metal command backend mismatch"):
+            execute.execute(q, self.lease)
+        self.assertNotIn("A1", self.calls)
 
     def test_artifact_change(self):
         q = state.create(self.config(EXPLICIT))

@@ -40,11 +40,17 @@ def materialize(e, n):
 
 def verify_geometry(attempt, record, e):
     actual = record["geometry"]
-    require(record["warm"] or "drawable" in attempt, "missing preparation geometry")
+    side = record["label"][0]
+    arms = e["arms"]
+    drawables = [arm.get("expected_drawable", e["drawable"]) for arm in arms.values()]
+    drawable_key = "drawable" if drawables[0] == drawables[1] else f"drawable_{side}"
+    expected_drawable = arms[side].get("expected_drawable", e["drawable"])
+    require(record["warm"] or drawable_key in attempt, "missing preparation geometry")
     require(
-        actual["drawable"] == attempt.setdefault("drawable", e["drawable"] or actual["drawable"]),
+        actual["drawable"] == attempt.setdefault(drawable_key, expected_drawable or actual["drawable"]),
         "drawable changed across launches",
     )
+    env_a, env_b = (arm.get("workload", arm["env"]) for arm in arms.values())
     for field, keys in (
         ("output", ("WINMAC_OUTPUT",)),
         (
@@ -60,8 +66,8 @@ def verify_geometry(attempt, record, e):
         ),
     ):
         # Allow a deliberate A/B rendering difference, never drift within an arm.
-        split = any(e["arms"]["A"]["env"].get(k) != e["arms"]["B"]["env"].get(k) for k in keys)
-        ref = attempt.setdefault("geometry", {}).setdefault(record["label"][0] if split else "shared", {})
+        split = any(env_a.get(k) != env_b.get(k) for k in keys)
+        ref = attempt.setdefault("geometry", {}).setdefault(side if split else "shared", {})
         require(ref.setdefault(field, actual[field]) == actual[field], f"{field} changed across launches")
 
 
@@ -254,6 +260,8 @@ def measure(q, e, attempt, live):
         record = {"label": label, "path": str(raw / (label + suffix)), "warm": warm, "start": time.time()}
         record["mod_sha256"] = hashes["quiet" if warm else "standard"]
         entry = job["checkpoint"]["arms"][label[0]]
+        if not warm and "backend" in entry:
+            record["prepared_backend"] = entry["backend"]
         if warm and entry.get("offline") and entry.get("reuse_offline"):
             record["reuse_offline"] = True
         attempt["runs"].append(record)
@@ -314,6 +322,24 @@ def measure(q, e, attempt, live):
     while index < len(steps):
         warm = index < 2
         arm = steps[index]
+        if index == 2:
+            a, b = (e["arms"][side] for side in "AB")
+            observed_a, observed_b = (job["checkpoint"]["arms"][side]["backend"] for side in "AB")
+            for selector, field in (
+                ("WINMAC_METAL_MTL4_COMPILER", "archive_compiler"),
+                ("WINMAC_METAL4_CMD", "metal4_command_path_marker"),
+            ):
+                requested_a, requested_b = (
+                    settings.get("workload", settings["env"]).get(selector) for settings in (a, b)
+                )
+                if observed_a[field] != observed_b[field] and (
+                    None in (requested_a, requested_b) or requested_a == requested_b
+                ):
+                    q.save(key, "warming", "A/B workload verification")
+                    raise ValueError(
+                        f"undeclared A/B Metal workload difference · {selector} · "
+                        f"A {observed_a[field]} · B {observed_b[field]}"
+                    )
         if warm and arm in ready:
             index += 1
             continue
@@ -585,7 +611,7 @@ def session(live):
             signal.signal(s, handler)
 
 
-def execute(q, lease, retry=None):
+def execute(q, lease, retry=None, *, approve=None):
     require_teardown(q)
     if retry:
         require(retry in q.jobs, "unknown experiment")
@@ -616,6 +642,8 @@ def execute(q, lease, retry=None):
             if retry and job.get("gpu_events") and job["gpu_events"][-1]["status"] == "pending":
                 raise Halt("pending GPU recovery · use resume")
         live = Live(q, lease)
+        if approve:
+            approve()
         with session(live), display(q):
             for e in todo:
                 experiment(q, e, live, bool(retry))

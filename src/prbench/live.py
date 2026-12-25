@@ -433,6 +433,12 @@ class Live:
             and not git(tree, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"),
             "worktree changed",
         )
+        if preset := a.get("preset"):
+            path = tree / preset["path"]
+            require(
+                path.resolve() == path and path.is_file() and digest(path) == preset["sha256"],
+                "locked preset changed",
+            )
 
     def verify(self, e, a):
         self.verify_inputs(a)

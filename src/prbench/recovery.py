@@ -78,7 +78,7 @@ def recover(q, e, a, live):
     q.save(e["id"], "checking", decision)
 
 
-def authorize(q, key, lease, check, *, accept_cli_update=False):
+def authorize(q, key, lease, check, *, accept_cli_update=False, confirm=None):
     """Recheck current preparation without changing the locked plan."""
     require_teardown(q)
     require(key in q.jobs, "unknown experiment")
@@ -120,6 +120,8 @@ def authorize(q, key, lease, check, *, accept_cli_update=False):
         print(k, v["revision"], "· cache files", v.get("cache", {}).get("files", "unvalidated"))
     if not check:
         q.check_lock(lease)
+        if confirm:
+            confirm()
         if proof:
             new_event(q, e, attempt, record, proof)
         if accept_cli_update:

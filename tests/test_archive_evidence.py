@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from prbench import cache_stats, evidence, plan
+from prbench import cache_stats, evidence
+from prbench.config import SERIES_X
 
 METAL4 = "winmac_metal: shader cache /example/archive (compiler=metal4, 9 shards read, req_tpg=1)"
 METAL3 = "winmac_metal: shader cache /example/archive (compiler=metal3, 16 pipeline archives read)"
@@ -14,7 +15,7 @@ SERIALIZATION = "winmac_metal: binary archive serialization failed for shard-0.t
 
 class ArchiveEvidenceTests(unittest.TestCase):
     def test_compiler_and_commands_are_independent(self):
-        self.assertEqual(plan.SERIES_X["WINMAC_METAL_MTL4_COMPILER"], "1")
+        self.assertEqual(SERIES_X["WINMAC_METAL_MTL4_COMPILER"], "1")
         for command, compiler, line, expected in (
             ("1", "0", METAL3, 16),
             ("0", "1", METAL4, 9),
@@ -31,8 +32,8 @@ class ArchiveEvidenceTests(unittest.TestCase):
     def test_distinct_protocol_failures(self):
         for log, env, error in (
             (COMMAND4, {}, "missing Metal archive read evidence"),
-            (METAL3 + "\n" + COMMAND4, plan.SERIES_X, "Metal compiler mismatch"),
-            (METAL4, plan.SERIES_X, "Metal command backend mismatch"),
+            (METAL3 + "\n" + COMMAND4, SERIES_X, "Metal compiler mismatch"),
+            (METAL4, SERIES_X, "Metal command backend mismatch"),
             (METAL3 + "\n" + COMMAND4, {"WINMAC_METAL4_CMD": "0"}, "Metal command backend mismatch"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):

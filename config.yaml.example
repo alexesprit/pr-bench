@@ -1,7 +1,7 @@
 # Copy to ~/.config/winmac-pr-bench/config.yaml and configure the inputs.
 # Paths may be absolute, home-relative or relative to this file.
 version: 1
-title_id: "7952987A"
+# Set title_id to the quoted eight-digit hex directory name if your title uses a different ID.
 paths:
   runner_dir: ~/Benchmarks/winmac-bench-macos
   virage_tracks: ~/Benchmarks/VIrage/tracks
@@ -16,3 +16,21 @@ paths:
   # fsr4_root: ~/Benchmarks/FSR4
   # application_dir: ~/Library/Application Support/winmac-pr-bench
   # cache_dir: ~/Library/Caches/winmac-pr-bench
+
+# Optional operator-owned benchmark policy. Uncomment and adapt after validating
+# it on your host. Keep title-specific routes and tuning in your local profile.
+# defaults:
+#   profile: metal4
+#   runtime: rosetta
+#   cooldown_seconds: 35
+#   pipeline_quiet_seconds: 5
+#   pipeline_timeout_seconds: 90
+#   retries: {git: 2, camera: 1, cold: 1, cpu: 1}
+#   gpu_recovery: {enabled: true, cooldown_seconds: 120, retries: 1, consecutive_limit: 0}
+#   cache: {mode: auto, allow_copy_fallback: true}
+# profiles:
+#   metal4:
+#     extends: explicit
+#     env:
+#       WINMAC_METAL4_CMD: "1"
+#       WINMAC_METAL_MTL4_COMPILER: "1"

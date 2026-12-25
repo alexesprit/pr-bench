@@ -6,7 +6,17 @@ from pathlib import Path
 
 import yaml
 
-from .config import Loader, mapping, matches, require
+from .config import (
+    Loader,
+    load,
+    mapping,
+    matches,
+    merge_settings,
+    profile_definitions,
+    require,
+    settings_block,
+    validate_settings,
+)
 
 DEFAULT_TITLE = "7952987A"
 DATABASE = "queues.sqlite3"
@@ -50,6 +60,8 @@ class Machine:
     fsr4_root: Path | None = None
     data_dir: Path | None = None
     title_id: str = DEFAULT_TITLE
+    defaults: dict = field(default_factory=dict)
+    profiles: dict = field(default_factory=dict)
 
     @property
     def runner(self):
@@ -60,7 +72,17 @@ class Machine:
         return self.runner_dir / "score-bench-log.py"
 
     def snapshot(self):
-        return {k: str(v) if v is not None else None for k, v in asdict(self).items()}
+        return {
+            k: str(v) if v is not None else None
+            for k, v in asdict(self).items()
+            if k in PATH_KEYS or k == "title_id"
+        }
+
+    def experiments(self, file):
+        file = file.expanduser().resolve(strict=True)
+        return load(
+            file.read_text(), base=file.parent, local_defaults=self.defaults, local_profiles=self.profiles
+        )
 
     def validate_source(self, source):
         for root in (self.application_dir, self.cache_dir):
@@ -100,19 +122,28 @@ def config_path():
     )
 
 
-def load_machine():
+def load_machine(*, policy=True):
     file = config_path()
     doc = {}
     if "WINMAC_PR_BENCH_CONFIG" in os.environ or file.exists() or file.is_symlink():
         require(file.is_file(), f"machine configuration does not exist: {file}")
-        doc = mapping(yaml.load(file.read_text(), Loader=Loader), {"version", "paths", "title_id"}, "machine")
+        doc = mapping(
+            yaml.load(file.read_text(), Loader=Loader),
+            {"version", "paths", "title_id", "defaults", "profiles"},
+            "local configuration",
+        )
         version = doc.get("version")
         require(type(version) is int and version == 1, "expected machine configuration version 1")
     raw = mapping(doc.get("paths", {}), PATH_KEYS, "paths")
     values = {k: absolute(v, k, file.parent) for k, v in raw.items()}
     title = doc.get("title_id", DEFAULT_TITLE)
     require(matches(r"[0-9a-fA-F]{8}", title), "title_id must be a quoted eight-digit hex string")
-    result = Machine(**values, title_id=title.upper())
+    defaults = profiles = None
+    if policy:
+        defaults = settings_block(doc.get("defaults", {}), file.parent, "local defaults")
+        profiles = profile_definitions(doc.get("profiles", {}))
+        validate_settings(merge_settings(defaults), profiles, file.parent)
+    result = Machine(**values, title_id=title.upper(), defaults=defaults or {}, profiles=profiles or {})
     inputs = [
         result.runner_dir,
         result.virage_tracks,

@@ -27,7 +27,18 @@ def checks(arm, meta, log, metrics):
         else:
             value = meta["env_overrides"].get(c["setting"])
             ok = value == c["equals"]
-        evidence.append({"check": c, "observed": value, "passed": ok})
+        evidence.append(
+            {
+                "check": c,
+                "observed": value,
+                "passed": ok,
+                "source": "runtime log"
+                if "log" in c
+                else "runtime counter"
+                if "counter" in c
+                else "runner request",
+            }
+        )
     return evidence
 
 
@@ -62,14 +73,14 @@ def geometry(log, env, record):
         require(output == env["WINMAC_OUTPUT"], "unexpected or missing output resolution")
 
 
-def verify_settings(env, log, record, phase):
-    expected = env["WINMAC_DATA_DIR"] + "\\" + paths.machine.title_id + "\\settings.ini"
+def verify_settings(arm, log, record, phase):
+    expected = arm["env"]["WINMAC_DATA_DIR"] + "\\" + paths.machine.title_id + "\\settings.ini"
     found = re.findall(r"^settings\s+(.+?\\settings\.ini): ", log, re.MULTILINE)
     caps = sorted(set(re.findall(r"frame-rate limit fps=(\d+)\b", log)))
     record.setdefault("settings_checks", {})[phase] = {"files": found, "caps": caps}
     require(found == [expected], f"{phase} missing or unexpected private settings path · {found}")
     require("frame-rate limit: the settings block does not hold" not in log, "title FPS override rejected")
-    requested = env.get("WINMAC_FRAME_RATE", "0")
+    requested = arm.get("workload", arm["env"]).get("WINMAC_FRAME_RATE", "0")
     if requested != "0" and caps != [requested]:
         observed = ", ".join(caps) or "missing"
         return f"{phase} FPS cap mismatch (expected {requested}, observed {observed})"
@@ -77,7 +88,7 @@ def verify_settings(env, log, record, phase):
 
 
 def workload(e, a, meta, log, warm, record):
-    env = a["env"]
+    env = a.get("workload", a["env"])
     geometry(log, env, record)
     gated = warm
     expected_mod = str(pipelines.dll(Path(record["path"]).parent)) if gated else a["mod"]
@@ -123,11 +134,12 @@ def workload(e, a, meta, log, warm, record):
     if env.get("WINMAC_UPSCALER") == "metalfx" and env.get("WINMAC_FSR4", "0") == "0":
         expected.append("MetalFX")
     mismatches = []
-    if problem := verify_settings(env, log, record, "validation" if warm else "scored"):
+    if problem := verify_settings(a, log, record, "validation" if warm else "scored"):
         mismatches.append(problem)
-    if e["drawable"] and record["geometry"]["drawable"] != e["drawable"]:
+    drawable = a.get("expected_drawable", e["drawable"])
+    if drawable and record["geometry"]["drawable"] != drawable:
         mismatches.append(
-            f"drawable changed (expected {e['drawable']}, observed {record['geometry']['drawable']})"
+            f"drawable changed (expected {drawable}, observed {record['geometry']['drawable']})"
         )
     require(not mismatches, " · ".join(mismatches))
     if "RAYS" in env:
@@ -227,6 +239,7 @@ def metal_cache(log, env, phase, record):
     require(rows, f"{phase} missing Metal archive read evidence")
     path, compiler, count = rows[-1]
     path, compiler = path.strip(), compiler.strip()
+    require(all(row[1].strip() == compiler for row in rows), f"{phase} Metal compiler changed during launch")
     require(compiler in {"metal3", "metal4"}, f"{phase} unknown Metal compiler {compiler}")
     cache_stats.verify_compiler(env, compiler, phase)
     metal4 = "Metal 4 command path active" in log
@@ -236,6 +249,41 @@ def metal_cache(log, env, phase, record):
         f"{phase} Metal command backend mismatch (expected Metal {'4' if command == '1' else '3'})",
     )
     return {"metal_cache_path": path, "compiler": compiler, "shards_read": int(count)}
+
+
+def backend_evidence(log, archive):
+    return {
+        "archive_compiler": archive["compiler"],
+        "metal4_command_path_marker": "present" if "Metal 4 command path active" in log else "absent",
+    }
+
+
+def require_same_backend(expected, observed, phase):
+    require(
+        expected == observed, f"{phase} Metal workload changed (expected {expected}, observed {observed})"
+    )
+
+
+def verify_retained_metal(entry, raw, arm):
+    env = arm.get("workload", arm["env"])
+    prepared = Path(entry["warmup"])
+    observed = {}
+    for phase, folder in (
+        ("warmup", prepared / "warmup-1"),
+        ("validation", prepared),
+        ("retained score", Path(entry["validated"])),
+    ):
+        path = folder / "winmac.log"
+        require(
+            path.is_relative_to(raw) and path.resolve() == path and path.is_file(),
+            f"missing or foreign retained {phase} Metal log",
+        )
+        log = ANSI.sub("", path.read_text(errors="replace"))
+        observed[phase] = backend_evidence(log, metal_cache(log, env, phase, {}))
+    baseline = entry.get("backend", observed["validation"])
+    for phase, value in observed.items():
+        require_same_backend(baseline, value, phase)
+    return baseline
 
 
 def evaluate(e, arm, dest, warm, record):
@@ -250,7 +298,13 @@ def evaluate(e, arm, dest, warm, record):
     require(not data["errors"] and not record["abort"] and overall["gpu_errors"] == 0, "runner aborted")
     log = ANSI.sub("", (dest / "winmac.log").read_text(errors="replace"))
     phase = "validation" if warm else "scored"
-    archive = metal_cache(log, arm["env"], phase, record)
+    env = arm.get("workload", arm["env"])
+    archive = metal_cache(log, env, phase, record)
+    backend = backend_evidence(log, archive)
+    record["workload_evidence"] = {phase: backend}
+    if not warm:
+        require("prepared_backend" in record, "missing preparation Metal evidence")
+        require_same_backend(record["prepared_backend"], backend, phase)
     for field, value in archive.items():
         require(cache.get(field) in (None, value), f"{phase} scorer Metal archive mismatch · {field}")
     cache.update(archive)
@@ -264,7 +318,10 @@ def evaluate(e, arm, dest, warm, record):
             "warmup data directory mismatch",
         )
         warm_log = ANSI.sub("", (folder / "winmac.log").read_text(errors="replace"))
-        metal_cache(warm_log, arm["env"], "warmup", record)
+        warm_archive = metal_cache(warm_log, env, "warmup", record)
+        warm_backend = backend_evidence(warm_log, warm_archive)
+        record["workload_evidence"]["warmup"] = warm_backend
+        require_same_backend(warm_backend, backend, "validation")
         require(
             all(
                 warm_meta["env_overrides"].get(k) == arm["env"][k]
@@ -273,7 +330,7 @@ def evaluate(e, arm, dest, warm, record):
             ),
             "warmup Metal backend override mismatch",
         )
-        if problem := verify_settings(arm["env"], warm_log, record, "warmup"):
+        if problem := verify_settings(arm, warm_log, record, "warmup"):
             raise ValueError(problem)
     metrics = [
         json.loads(s) for s in (dest / "metrics/virage.jsonl").read_text().splitlines() if s.startswith("{")

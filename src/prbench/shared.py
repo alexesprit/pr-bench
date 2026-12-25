@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import cache_stats, paths, resources, snapshots
 from .config import WORKLOAD, require
+from .evidence import verify_retained_metal
 from .plan import clean_env, digest
 from .revisions import git, out
 from .sizes import format_size
@@ -385,6 +386,7 @@ def publish_baseline(q, e, attempt, entry, fingerprint):
                 "settings",
                 "activation",
                 "pipeline_waits",
+                "backend",
             )
         },
     }
@@ -448,7 +450,7 @@ def restore_offline(q, e, attempt, entry, fingerprint, *, replace=False):
     return False
 
 
-def evidence(q, producer, entry):
+def evidence(q, producer, entry, arm):
     score = Path(entry["validated"]) / "score.json"
     require(
         score.resolve() == score and score.is_relative_to(q.folder / "raw" / producer),
@@ -458,7 +460,7 @@ def evidence(q, producer, entry):
     data = json.loads(score.read_text())
     require(data["cache"]["warm"] and not data["cache"]["cold_reasons"], "shared preparation was cold")
     require(all(c["passed"] for c in entry["activation"]), "shared preparation failed activation")
-    cache_stats.verify_retained_writes(entry, q.folder / "raw" / producer)
+    return verify_retained_metal(entry, q.folder / "raw" / producer, arm)
 
 
 def restore_baseline(q, e, attempt, entry, fingerprint):
@@ -471,7 +473,7 @@ def restore_baseline(q, e, attempt, entry, fingerprint):
         folder = directory(q, "baseline", ref)
         info = attempt.setdefault("cache_reuse", {}).setdefault("A", {})
         try:
-            evidence(q, producer, ref["evidence"])
+            backend = evidence(q, producer, ref["evidence"], arm)
             marker = folder / "marker"
             require(
                 marker.resolve() == marker and digest(marker) == ref["marker"], "shared warm marker changed"
@@ -488,6 +490,7 @@ def restore_baseline(q, e, attempt, entry, fingerprint):
             entry.update(
                 ref["evidence"],
                 initialized=True,
+                backend=backend,
                 ready=True,
                 cache=seal(dest),
                 shared=producer,

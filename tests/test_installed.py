@@ -254,7 +254,7 @@ experiments:
         git(path, "config", "user.email", "test@example.invalid")
         git(path, "config", "user.name", "Fixture")
 
-    def invoke(self, cwd, *args, expected=0):
+    def invoke(self, cwd, *args, expected=0, combined=False):
         p = subprocess.run(
             [CLI, *args],
             env=self.environment,
@@ -265,7 +265,7 @@ experiments:
             timeout=45,
         )
         self.assertEqual(p.returncode, expected, p.stderr + p.stdout[-1600:])
-        return p.stdout if expected == 0 else p.stdout + p.stderr
+        return p.stdout if expected == 0 and not combined else p.stdout + p.stderr
 
     def test_installed_queue(self):
         self.invoke(self.outside, "plan", "../configs/experiment.yaml")
@@ -295,6 +295,7 @@ experiments:
         )
         self.assertFalse((self.home / "Development").exists())
         self.assertFalse((self.home / "Library/Application Support/winmac-pr-bench" / DATABASE).exists())
+
         self.assertEqual(list(self.outside.iterdir()), [])
         self.assertEqual(list(self.other.iterdir()), [])
         db = sqlite3.connect(self.data / DATABASE)
@@ -358,6 +359,79 @@ experiments:
         self.assertNotIn(key, self.invoke(self.other, "seed", "list"))
         self.assertEqual(file.read_text(), "fixture")
         print("Synthetic queue", folder)
+
+    def test_installed_profile_approval(self):
+        preset = self.source / "tools/macos/sets/fixture.txt"
+        preset.parent.mkdir()
+        preset.write_text("WINMAC_METAL_MTL4_COMPILER=1\n")
+        git(self.source, "add", str(preset))
+        git(self.source, "commit", "-qm", "Add synthetic preset")
+        self.machine_file.write_text(
+            self.machine_file.read_text()
+            + """
+defaults:
+  profile: fixture
+  threshold_percent: 3
+  shader_jobs: 1
+profiles:
+  fixture:
+    extends: series-x
+    env: {WINMAC_SET: fixture}
+    preset_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+"""
+        )
+        self.invoke(self.other, "validate", self.config)
+        self.assertIn("preset SHA-256", self.invoke(self.outside, "doctor", self.config, combined=True))
+        self.invoke(self.outside, "plan", self.config)
+        (folder,) = (self.data / "queues").iterdir()
+        lock = folder / "plan.lock.json"
+        contents = lock.read_bytes()
+        self.assertIn("preset SHA-256", contents.decode())
+        self.assertIn("approval required", self.invoke(self.other, "run", self.config, expected=2))
+        self.assertIn(
+            "unknown experiment", self.invoke(self.other, "retry", "typo", "--accept-deviations", expected=2)
+        )
+        self.assertFalse((folder / "configuration-accepted").exists())
+        self.invoke(self.other, "run", self.config, "--accept-deviations")
+        self.assertTrue((folder / "configuration-accepted").is_file())
+        self.assertEqual(lock.read_bytes(), contents)
+        output = json.loads((folder / "results.json").read_text())
+        self.assertTrue(output["configuration_approval"]["accepted"])
+        observed = output["jobs"]["synthetic"]["attempts"][0]["runs"][0]["workload_evidence"]
+        self.assertEqual(observed["validation"]["archive_compiler"], "metal4")
+        self.invoke(self.other, "resume")
+
+    def test_offline_checks_use_imported_remote_refs(self):
+        preset = self.source / "tools/macos/sets/fixture.txt"
+        preset.parent.mkdir()
+        preset.write_text("WINMAC_METAL_MTL4_COMPILER=1\n")
+        pin = self.source / "rust-toolchain.toml"
+        pin.write_text('[toolchain]\nchannel = "1.98.1"\n')
+        git(self.source, "add", ".")
+        git(self.source, "commit", "-qm", "Add remote preset and Rust pin")
+        self.config.write_text(
+            self.config.read_text()
+            .replace(
+                "repository: ../local source",
+                "repository: fixture/WinMac\n  env: {WINMAC_SET: fixture}",
+            )
+            .replace("candidate: {revision: main", "candidate: {revision: refs/heads/main")
+        )
+        self.environment.update(
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0=f"url.{self.source}.insteadOf",
+            GIT_CONFIG_VALUE_0="https://github.com/fixture/WinMac.git",
+        )
+        self.assertIn("import with plan", self.invoke(self.other, "validate", self.config, expected=2))
+        self.invoke(self.outside, "plan", self.config)
+        (cache,) = (self.data / "repositories").glob("*.git")
+        revision = git(cache, "rev-parse", "--verify", "refs/source/heads/main")
+        self.assertEqual(revision, git(self.source, "rev-parse", "HEAD"))
+        self.environment["GIT_ALLOW_PROTOCOL"] = ""
+        self.invoke(self.other, "validate", self.config)
+        self.assertIn(
+            "Rust target x86_64-pc-windows-gnullvm installed", self.invoke(self.other, "doctor", self.config)
+        )
 
     def test_clean_saved_seeds(self):
         self.invoke(self.other, "plan", self.config)

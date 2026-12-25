@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import builds, cache_stats, resources, shared
 from .config import require
+from .evidence import verify_retained_metal
 from .failures import Halt
 from .plan import digest
 from .timing import timed
@@ -72,6 +73,7 @@ def record_run(job, e, r):
             offline=r.get("prewarm_stats") or entry.get("offline"),
             warmup=r["path"],
             pipeline_waits=r["pipeline_waits"],
+            backend=r["workload_evidence"]["validation"],
         )
     entry.update(
         settings=r["settings_checks"],
@@ -172,7 +174,7 @@ def restore(q, job, e, a, live, *, inspect=False):
             "missing pipeline readiness evidence in the preparation checkpoint",
         )
         if producer := entry.get("shared"):
-            shared.evidence(q, producer, entry)
+            entry["backend"] = shared.evidence(q, producer, entry, arm)
             require(entry.get("offline") and entry.get("settings"), "incomplete shared preparation evidence")
             ready.add(k)
             notes.append(f"{k} reused validated shared preparation")
@@ -195,7 +197,7 @@ def restore(q, job, e, a, live, *, inspect=False):
         )
         if not entry.get("offline") or not entry.get("warmup") or not entry.get("settings"):
             raise Halt("incomplete preparation evidence")
-        cache_stats.verify_retained_writes(entry, q.folder / "raw" / e["id"])
+        entry["backend"] = verify_retained_metal(entry, q.folder / "raw" / e["id"], arm)
         ready.add(k)
         notes.append(f"{k} reused shader prewarm, live warmup, cache and settings checks")
     return ready

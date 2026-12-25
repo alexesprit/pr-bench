@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import paths as local
 from . import seeds, title_data
-from .config import require, validate_workload
+from .config import deviation, profile_inputs, require, resolve_workload
 from .failures import Halt, diagnostic, transient
 from .paths import arm_paths
 from .revisions import Resolver, git, out
@@ -22,42 +22,6 @@ from .revisions import Resolver, git, out
 PREWARM_HOOK = Path(__file__).with_name("prewarm.bash")
 WINMAC_HELPERS = Path(__file__).parent / "helpers/winmac"
 COMPILE = WINMAC_HELPERS / "compile.bash"
-SERIES_X = {
-    "WINMAC_METALFX_FG": "0",
-    "WINMAC_LIVE_BUDGET": "0",
-    "WINMAC_COMPUTE_WAIT_MS": "500",
-    "WINMAC_CONSOLE": "series-x",
-    "RAYS": "1",
-    "WINMAC_FRAME_RATE": "120",
-    "WINMAC_METAL4_CMD": "1",
-    "WINMAC_METAL_MTL4_COMPILER": "1",
-    "WINMAC_METAL_DIRECT_INDIRECT_COMPUTE": "0",
-    "WINMAC_RAY_EMPTY_PROGRAMS": "",
-    "WINMAC_METAL_CANONICAL_SPANS": "1",
-    "WINMAC_OUTPUT": "2560x1440",
-    "WINMAC_RENDER_SIZE": "1472x828",
-    "WINMAC_VIRTUAL_4K_UI": "1",
-    "WINMAC_UPSCALER": "metalfx",
-    "WINMAC_UPSCALER_MODE": "balanced",
-    "WINMAC_FSR4": "0",
-    "WINMAC_FIDELITYFX_METALFX": "temporal",
-    "WINMAC_METAL_DRAWABLE": "",
-}
-SERIES_S = {
-    "WINMAC_CONSOLE": "series-s",
-    "WINMAC_RENDER_SIZE": "1280x720",
-    "WINMAC_OUTPUT": "1920x1080",
-    "WINMAC_UPSCALER": "metalfx",
-    "WINMAC_UPSCALER_MODE": "quality",
-    "WINMAC_FIDELITYFX_METALFX": "temporal",
-    "WINMAC_FSR4": "0",
-    "WINMAC_METAL4_CMD": "1",
-    "RAYS": "1",
-    "WINMAC_VIRTUAL_4K_UI": "0",
-    "WINMAC_FRAME_RATE": "120",
-    "WINMAC_METALFX_FG": "0",
-    "WINMAC_METAL_DRAWABLE": "",
-}
 BENCH = {
     "WINMAC_PREWARM_JOBS": "1",
     "WINMAC_LOG": "info",
@@ -257,7 +221,7 @@ def effective(a, tree, cache, build_tools):
     if native:
         require(int(platform.mac_ver()[0].split(".")[0] or 0) >= 27, "native runtime requires macOS 27+")
     data = tree.parent / "data"
-    fsr = a["inputs"].get("WINMAC_FSR4", "0") != "0"
+    fsr = a.get("workload", a["inputs"]).get("WINMAC_FSR4", "0") != "0"
     bridge = ("metal-arm64" if native else "metal") + ("-fsr4" if fsr else "")
     env = (
         a["inputs"]
@@ -293,7 +257,6 @@ def effective(a, tree, cache, build_tools):
             "set paths.fsr4_root to a provisioned upstream FSR 4 runtime",
         )
         env["WINMAC_FSR4_ROOT"] = str(m.fsr4_root)
-    validate_workload(env)
     return env
 
 
@@ -306,6 +269,57 @@ def resolve(e, root, resolvers):
         arm["store"] = str(resolvers[repo].store)
         arm["revision"] = resolvers[repo].pin(repo, arm["revision"])
     e.pop("planning_arm")
+
+
+def inspect_presets(e, sources):
+    """Compare the actual revision-local preset bytes without running a launcher."""
+    changes = []
+    operator = e.get("configuration", {}).get("operator_profile")
+    for side, a in e["arms"].items():
+        inputs = a["inputs"]
+        name = inputs.get("WINMAC_SET")
+        if not name:
+            continue
+        repo, revision = sources[side]
+        path = f"tools/macos/sets/{name}.txt"
+        entry = git(repo, "ls-tree", revision, "--", path)
+        require(
+            entry.startswith(("100644 blob ", "100755 blob ")),
+            f"{e['id']}/{side} missing regular preset {path}",
+        )
+        contents = git(repo, "show", f"{revision}:{path}", raw=True)
+        sha = hashlib.sha256(contents).hexdigest()
+        a["preset"] = {"name": name, "path": path, "sha256": sha}
+        pins = a.get("expected_preset_hashes", [])
+        for expected in pins:
+            if sha != expected:
+                changes.append(
+                    deviation("preset SHA-256", expected, sha, f"{revision}:{path}", f"{e['id']}/{side}")
+                )
+        flags = {}
+        for line in contents.decode().split("\n"):
+            key, separator, value = line.partition("=")
+            if line and not line.startswith("#"):
+                require(separator and key.startswith(("WINMAC_", "WINE")), f"invalid preset line in {path}")
+                flags.setdefault(key, value)
+        a["preset"]["workload_defaults"] = {key: value for key, value in flags.items() if key not in inputs}
+        matches_operator = operator and operator["inputs"].get("WINMAC_SET") == name
+        changes.extend(
+            resolve_workload(
+                e,
+                side,
+                a,
+                flags,
+                f"{revision}:{path}",
+                compare_preset=bool(matches_operator and (not pins or sha in pins)),
+            )
+        )
+    a, b = (arm.get("preset") for arm in e["arms"].values())
+    if a and b and a["name"] == b["name"] and a["sha256"] != b["sha256"]:
+        changes.append(
+            deviation("preset SHA-256", a["sha256"], b["sha256"], "candidate revision", f"{e['id']}/B")
+        )
+    return changes
 
 
 def track(spec):
@@ -331,26 +345,6 @@ def screening_threshold(e):
     if "threshold_percent" in e:
         return e["threshold_percent"], "Operator-supplied screening threshold"
     return None, "No calibrated threshold supplied"
-
-
-def profile_inputs(e, a):
-    inputs = {
-        "series-x": SERIES_X,
-        "series-s": SERIES_S,
-        "explicit": {"WINMAC_CONSOLE": "series-s", "WINMAC_METALFX_FG": "0"},
-    }[e["extends"]] | a["overrides"]
-    # Series S's explicit size would otherwise mask a quality/scale experiment.
-    if (
-        e["extends"] in ("series-s", "series-x")
-        and "WINMAC_RENDER_SIZE" not in a["overrides"]
-        and ({"WINMAC_RENDER_SCALE", "WINMAC_UPSCALER_MODE", "WINMAC_OUTPUT"} & a["overrides"].keys())
-    ):
-        inputs.pop("WINMAC_RENDER_SIZE")
-    require(
-        inputs.get("RAYS", "1") == "1" or inputs.get("WINMAC_RAY_QUERIES", "0") == "0",
-        "ray query selection requires hardware rays",
-    )
-    return inputs
 
 
 def compiler_input(files, script, arm):
@@ -389,19 +383,28 @@ def compiler_input(files, script, arm):
 
 def prepare_plan(e, folder, build_tools):
     e["order"] = ["A1", "B1", "B2", "A2"]
-    e["route"], e["passes"] = track(e["track"])
-    e["duration"] = str(sum(p["seconds"] for p in e["passes"])) + "s"
     e["activation"] = (
         "Configuration comparison. Review the activation checks before attributing a feature effect."
         if any(c for c in e["arms"]["B"]["checks"] if "setting" not in c)
         else "Activation unknown. This compares whole configurations only. No optimization attribution."
     )
+    for a in e["arms"].values():
+        if "inputs" not in a:
+            a["inputs"] = profile_inputs(e, {"overrides": a["env"]})
+            a["setting_sources"] = {key: "saved request" for key in a["inputs"]}
+    e.setdefault("configuration", {}).setdefault("deviations", [])
+    for side, arm in e["arms"].items():
+        if not arm["inputs"].get("WINMAC_SET") and "workload" not in arm:
+            e["configuration"]["deviations"].extend(resolve_workload(e, side, arm))
+    presets = inspect_presets(e, {side: (arm["store"], arm["revision"]) for side, arm in e["arms"].items()})
+    e["configuration"]["deviations"].extend(presets)
+    e["route"], e["passes"] = track(e["track"])
+    e["duration"] = str(sum(p["seconds"] for p in e["passes"])) + "s"
     for key, a in e["arms"].items():
         e["planning_arm"] = key
         tree, cache = arm_paths(folder, e["id"], "{attempt}", key)
         a.update(tree=str(tree), cache=str(cache), overrides=a.pop("env"))
         a["mod"] = str(Path(e["raw"]) / "mod/virage.dll")
-        a["inputs"] = profile_inputs(e, a)
         a["base_profile"] = e["extends"]
         a["env"] = effective(a, tree, cache, build_tools)
         a["game"] = str(local.machine.game_exe.resolve())
@@ -418,11 +421,9 @@ def prepare_plan(e, folder, build_tools):
         script = git(store, "show", f"{revision}:tools/macos/winmac.sh")
         a["reuse_windows_build"] = '[ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0' in script
         a["compiler_input"] = compiler_input(files, script, a)
-        a["expected_internal"] = a["env"].get("WINMAC_RENDER_SIZE")
-        forced = a["env"].get("WINMAC_METAL_DRAWABLE")
-        if forced and forced != "game":
-            require(e["drawable"] in (None, forced), "forced drawable conflicts with expected drawable")
-            e["drawable"] = forced
+    drawables = {a["expected_drawable"] for a in e["arms"].values()}
+    if len(drawables) == 1:
+        e["drawable"] = next(iter(drawables))
     for field in ("source", "source_sha256", "saves_storage_sha256"):
         require(
             e["arms"]["A"]["title_data"][field] == e["arms"]["B"]["title_data"][field],
@@ -478,8 +479,10 @@ def prewarm_jobs(request, tools):
 
 def plan(rows, folder):
     build_tools = prerequisites(rows)
+    local_defaults = rows[0].get("configuration", {}).get("local_defaults", {})
     resolvers = {}
     for e in rows:
+        e.get("configuration", {}).pop("local_defaults", None)
         e["report"] = str(folder / (e["id"] + "-results.md"))
         e["raw"] = str(folder / "raw" / e["id"] / "{attempt}")
         phase = "resolution"
@@ -529,6 +532,7 @@ def plan(rows, folder):
         "queue": folder.name,
         "folder": str(folder),
         "machine": local.machine.snapshot(),
+        "local_defaults": local_defaults,
         "experiments": rows,
         "tools": tools,
         "preparation": "--prewarm always --warmup always --max-warm-passes 1",

@@ -121,6 +121,23 @@ class Queue:
         require(self.db.execute("PRAGMA quick_check").fetchone() == ("ok",), "SQLite integrity check failed")
         self.reload_if_changed()
 
+    @property
+    def deviations(self):
+        return [
+            change
+            for e in self.spec["experiments"]
+            for change in e.get("configuration", {}).get("deviations", [])
+        ]
+
+    @property
+    def deviations_accepted(self):
+        receipt = self.folder / "configuration-accepted"
+        return receipt.is_file() and not receipt.is_symlink() and receipt.read_text().strip() == self.lock_sha
+
+    def accept_deviations(self, lease):
+        self.check_lock(lease)
+        write(self.folder / "configuration-accepted", self.lock_sha)
+
     def reload_if_changed(self):
         version = self.db.execute("PRAGMA data_version").fetchone()[0]
         if version == getattr(self, "version", None):

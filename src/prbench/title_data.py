@@ -118,7 +118,7 @@ def contents(root, dest=None):
 def lock(arm, source):
     paths.machine.validate_source(source)
     text = read_settings(source)
-    data, changes = settings(text, arm["base_profile"], arm["env"])
+    data, changes = settings(text, arm["base_profile"], arm.get("workload", {}) | arm["env"])
     return {
         "source": str(source),
         "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
@@ -134,7 +134,7 @@ def prepare(arm, root):
     if arm["env"]["WINMAC_DATA_DIR"] != windows(root) or root.is_relative_to(source):
         raise Halt("invalid private data root")
     text = read_settings(source)
-    data, _ = settings(text, arm["base_profile"], arm["env"])
+    data, _ = settings(text, arm["base_profile"], arm.get("workload", {}) | arm["env"])
     if hashlib.sha256(text.encode()).hexdigest() != locked["source_sha256"]:
         raise Halt("shared settings changed since planning")
     title = root / paths.machine.title_id

@@ -27,7 +27,7 @@ def score(folder):
     cache = {
         "warm": not misses,
         "cold_reasons": [f"flight_ir_misses={misses}"] if misses else [],
-        "compiler": "metal4",
+        "compiler": re.search(r"shader cache .+ \(compiler=(metal[34]),", log)[1],
         "shards_read": 18,
         "ir_hits": 3765,
         "ir_misses_total": misses,
