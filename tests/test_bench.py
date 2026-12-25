@@ -28,6 +28,17 @@ def config(*items, **defaults):
     return load(json.dumps({"version": 1, "defaults": defaults, "experiments": items}))
 
 
+def fake_prewarm(cache, dest, jobs):
+    archive = cache / "metal-cache-m4-v2-f1010-fixture"
+    archive.mkdir(exist_ok=True)
+    (archive / "pipelines-g-00.metallib").write_text("offline verified")
+    for phase, count in jobs.items():
+        content = f"pr-bench prewarm {phase} jobs={count}\n"
+        if phase == "only":
+            content += "1 of 1 containers (100%), 1 s; 0 cached, 1 translated, 0 refused\ncontainers   1 in 1 s: 0 already cached, 1 translated, 0 refused\n"
+        (dest / f"prewarm-{phase}.log").write_text(content)
+
+
 def fake_runner(args, a, dest, mode, jobs=None):
     """Consume the actual argv vector and emit minimal VIrage and Metal evidence."""
 
@@ -121,10 +132,10 @@ def fake_runner(args, a, dest, mode, jobs=None):
     (root / "metal-cache-m4-v2-f1010-fixture/pipelines-g-00.metallib").write_text("fake")
     (dest / "metrics").mkdir(parents=True)
     if warm:
-        for file in ("prewarm-only.log", "prewarm-recent.log", "warmup-1/run-meta.json"):
+        for file in ("warmup-1/run-meta.json",):
             (dest / file).parent.mkdir(exist_ok=True)
             (dest / file).write_text("{}")
-        for phase, count in jobs.items():
+        for phase, count in (jobs or {}).items() if offline else ():
             content = f"pr-bench prewarm {phase} jobs={count}\n"
             if phase == "only":
                 content += "26503 of 26503 containers (100%), 18 s; all files so far: 25680 cached, 1 translated, 208 refused\ncontainers   25889 in 18.1 s: 25680 already cached, 1 translated, 208 refused\nmetal_archive compiler=metal4 enabled=1 shards_loaded=3 shards_written=1 failures=0\n"
@@ -268,6 +279,10 @@ class Bench(unittest.TestCase):
 
         def fake_cmd(obj, args, a, log, dest=None, *, jobs=None):
             name = dest.name if dest else log.stem
+            if dest and args[1:2] == ["-c"]:
+                log.touch()
+                fake_prewarm(Path(a["cache"]), dest, jobs)
+                return 0
             if not name.endswith("-bridge"):
                 self.calls.append(name)
             ident = dest.parent.parent.name if dest else log.parent.parent.name
@@ -288,7 +303,7 @@ class Bench(unittest.TestCase):
                         "mtl4 submit failed: domain=MTL4CommandQueueErrorDomain code=1 iogpu=2"
                     )
                 else:
-                    dest.mkdir()
+                    dest.mkdir(exist_ok=True)
                     if mode == "offline-metal":
                         (dest / "prewarm-only.log").write_text(
                             "MTLCommandBufferErrorDomain: command buffer failed"
@@ -303,7 +318,7 @@ class Bench(unittest.TestCase):
                 }
                 return 7
             if mode in ("reset", "reset-busy"):
-                dest.mkdir()
+                dest.mkdir(exist_ok=True)
                 log.write_text("GPU/CRASH EARLY EXIT MTL4CommandQueueErrorDomain")
                 (dest / "run-meta.json").write_text(
                     '{"abort_reason":"gpu_fault:MTL4CommandQueueErrorDomain"}'

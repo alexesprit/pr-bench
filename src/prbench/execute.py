@@ -224,6 +224,7 @@ def measure(q, e, attempt, live):
     q.save(key, "preparing", "benchmark mod verified")
 
     baseline_key = None
+    offline_key = None
     if (
         e["cache"]["mode"] != "cold"
         and sum(
@@ -232,7 +233,10 @@ def measure(q, e, attempt, live):
         )
         > 1
     ):
-        baseline_key = shared.preparation_key(q, e, e["arms"]["A"], attempt["builds"]["A"])
+        offline_key = shared.offline_key(q, e, e["arms"]["A"], attempt["builds"]["A"])
+        baseline_key = shared.preparation_key(
+            q, e, e["arms"]["A"], attempt["builds"]["A"], offline=offline_key
+        )
     if baseline_key and "A" not in ready and "A" not in attempt.get("cache_reuse", {}):
         entry = job["checkpoint"]["arms"]["A"]
         with timed(attempt, "seed"):
@@ -240,6 +244,8 @@ def measure(q, e, attempt, live):
                 verify_geometry(attempt, {"warm": True, "label": "A", "geometry": entry["geometry"]}, e)
                 ready.add("A")
                 q.save(key, "preparing", "validated baseline snapshot")
+            elif offline_key and shared.restore_offline(q, e, attempt, entry, offline_key):
+                q.save(key, "preparing", "verified offline baseline snapshot")
 
     def launch(label, warm, suffix):
         live.last = {}
@@ -253,14 +259,32 @@ def measure(q, e, attempt, live):
         attempt["runs"].append(record)
         q.save(key, stage, label)
         try:
-            live.launch(e, e["arms"][label[0]], record, attempt["builds"][label[0]])
+            side = label[0]
+            a = e["arms"][side]
+            build = attempt["builds"][side]
+            if warm and side == "A" and offline_key and not record.get("reuse_offline"):
+                live.prewarm(e, a, record, build)
+                entry.update(
+                    offline=record["prewarm_stats"],
+                    ready=False,
+                    reuse_offline=True,
+                    cache=checkpoints.seal(Path(a["cache"])),
+                )
+                try:
+                    shared.publish_offline(q, e, attempt, record, offline_key)
+                except (OSError, ValueError) as exc:
+                    attempt.setdefault("checkpoint_events", []).append(
+                        f"A offline snapshot unavailable · {exc}"
+                    )
+                q.save(key, stage, label)
+            live.launch(e, a, record, build)
             verify_geometry(attempt, record, e)
             if warm or label != e["order"][-1]:
                 checkpoints.record_run(job, e, record)
         except BaseException as exc:
             record["valid"] = False
             record["error"] = diagnostic(exc)
-            if warm and record.get("offline_valid"):
+            if warm and record.get("offline_valid") and not entry.get("offline"):
                 entry.update(
                     offline=record["prewarm_stats"],
                     ready=False,
@@ -326,6 +350,12 @@ def measure(q, e, attempt, live):
             recovery.recover(q, e, attempt, live)
             q.save(key, "checking", "recheck prepared arms")
             ready = checkpoints.restore(q, job, e, attempt, live)
+            if label.startswith("A") and offline_key and "A" not in ready:
+                entry = job["checkpoint"]["arms"]["A"]
+                if not entry.get("cache") and shared.restore_offline(
+                    q, e, attempt, entry, offline_key, replace=True
+                ):
+                    q.save(key, "preparing", "verified offline baseline snapshot")
             restart += 1
             index = 0
             continue
@@ -564,7 +594,10 @@ def execute(q, lease, retry=None):
                 if (
                     records
                     and "end" not in records[-1]
-                    and Path(records[-1]["path"]).with_suffix(".log").exists()
+                    and any(
+                        Path(records[-1]["path"]).with_suffix(suffix).exists()
+                        for suffix in (".log", ".offline.log")
+                    )
                 ):
                     raise Halt("runner exited without a verified teardown record · inspect before restarting")
             if job.get("stop") and (

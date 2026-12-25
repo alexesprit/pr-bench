@@ -10,8 +10,8 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from . import paths, resources, snapshots
-from .config import require
+from . import cache_stats, paths, resources, snapshots
+from .config import WORKLOAD, require
 from .plan import clean_env, digest
 from .revisions import git, out
 
@@ -22,6 +22,12 @@ PRIVATE_ENV = {
     "WINMAC_DATA_DIR",
     "WINMAC_CONFIG",
     "CARGO_TARGET_DIR",
+}
+# These controls select runtime rendering, including shader variants, without
+# changing the stock executable or bridge build. Keep unclassified overrides.
+RUNTIME_ONLY = (WORKLOAD - {"WINMAC_SET", "WINMAC_FSR4"}) | {
+    "WINMAC_CONSERVATIVE_GRID",
+    "WINMAC_CONSERVATIVE_GRID_LAYERS",
 }
 
 
@@ -41,8 +47,14 @@ def build_contract(e, arm):
         "native_helper": arm.get("native_helper", False),
         "parallel": bool(e.get("build_jobs")),
         "compiler_input": arm.get("compiler_input"),
-        "env": environment(arm),
+        "env": {name: value for name, value in environment(arm).items() if name not in RUNTIME_ONLY},
     }
+
+
+def build_arm(arm):
+    if not supported(arm):
+        return arm
+    return arm | {"env": {name: value for name, value in arm["env"].items() if name not in RUNTIME_ONLY}}
 
 
 def installation(root):
@@ -159,11 +171,32 @@ def build_key(e, arm):
         return None
 
 
-def preparation_key(q, e, a, build):
+def offline_key(q, e, a, build):
     try:
-        runtime = runtime_inputs(a)
         game = Path(a["game"])
-        actual_game = [installation(game), installation(game.parent)]
+        return key(
+            {
+                "queue_plan": q.lock_sha,
+                "build": relative_build(a, build),
+                "game": [installation(game), installation(game.parent)],
+                "runtime": runtime_inputs(a),
+                "architecture": a["runtime"],
+                "revision": a["revision"],
+                "env": environment(a),
+                "seed": q.jobs[e["id"]].get("seed_lock", e["cache"].get("locked")),
+                "cache_mode": e["cache"]["mode"],
+                "prewarm_jobs": e["prewarm_jobs"],
+            }
+        )
+    except (KeyError, OSError, ValueError):
+        return None
+
+
+def preparation_key(q, e, a, build, *, offline=None):
+    offline = offline or offline_key(q, e, a, build)
+    if not offline:
+        return None
+    try:
         track = {
             name: e.get(name)
             for name in (
@@ -172,27 +205,17 @@ def preparation_key(q, e, a, build):
                 "passes",
                 "profile",
                 "drawable",
-                "prewarm_jobs",
                 "pipeline_quiet_seconds",
                 "pipeline_timeout_seconds",
                 "duration",
             )
         }
-        policy = e["cache"]
         return key(
             {
-                "queue_plan": q.lock_sha,
-                "build": relative_build(a, build),
-                "game": actual_game,
-                "runtime": runtime,
-                "architecture": a["runtime"],
-                "revision": a["revision"],
-                "env": environment(a),
+                "offline": offline,
                 "title_data": a["title_data"],
                 "checks": a["checks"],
                 "track": track,
-                "seed": policy.get("locked"),
-                "cache_mode": policy["mode"],
             }
         )
     except (KeyError, OSError, ValueError):
@@ -207,7 +230,7 @@ def relative_build(arm, build):
 def root(q, kind):
     parent = (
         paths.arm_paths(q.folder, "shared", 1, "A")[1].parents[2]
-        if kind == "baseline"
+        if kind in ("offline", "baseline")
         else q.folder.parents[1] / "worktrees" / q.folder.name
     )
     return parent / "shared" / kind
@@ -255,10 +278,6 @@ def transfer(source, target, *, fallback=True):
 
 def candidates(q, field, fingerprint, kind):
     for name, job in q.jobs.items():
-        if field == "shared_baseline" and (
-            job["state"] not in ("completed", "inconclusive") or job.get("gpu_events")
-        ):
-            continue
         for attempt in reversed(job["attempts"]):
             refs = attempt.get(field, {})
             if (
@@ -344,20 +363,11 @@ def restore_build(q, e, k, fingerprint, attempt, live):
 
 
 def publish_baseline(q, e, attempt, entry, fingerprint):
-    source = Path(e["arms"]["A"]["cache"])
-    resources.verify(q, source)
+    source, folder, inventory, info = publish_cache(q, e, attempt, "baseline")
     marker = source / ".bench-warm.json"
     require(marker.is_file() and marker.resolve() == marker, "missing validated warm marker")
-    folder = allocate(q, "baseline")
-    dest = folder / "data"
-    dest.mkdir()
-    info = attempt.setdefault("baseline_snapshot", {})
-    inventory = snapshots.duplicate(source, dest, e["cache"]["allow_copy_fallback"], info)
     cloned = transfer(marker, folder / "marker", fallback=e["cache"]["allow_copy_fallback"])
     info["cloned" if cloned else "copied"] += 1
-    for file in dest.rglob("*"):
-        if file.is_file():
-            file.chmod(0o400)
     (folder / "marker").chmod(0o400)
     attempt.setdefault("shared_baseline", {})[fingerprint] = {
         "id": folder.name,
@@ -377,6 +387,64 @@ def publish_baseline(q, e, attempt, entry, fingerprint):
             )
         },
     }
+
+
+def publish_cache(q, e, attempt, kind):
+    source = Path(e["arms"]["A"]["cache"])
+    resources.verify(q, source)
+    folder = allocate(q, kind)
+    dest = folder / "data"
+    dest.mkdir()
+    info = attempt.setdefault(kind + "_snapshot", {})
+    inventory = snapshots.duplicate(source, dest, e["cache"]["allow_copy_fallback"], info)
+    for file in dest.rglob("*"):
+        if file.is_file():
+            file.chmod(0o400)
+    return source, folder, inventory, info
+
+
+def publish_offline(q, e, attempt, record, fingerprint):
+    require(record.get("offline_valid"), "missing verified offline prewarm")
+    stats = record["prewarm_stats"]
+    cache_stats.validate(stats)
+    _, folder, inventory, _ = publish_cache(q, e, attempt, "offline")
+    attempt.setdefault("shared_offline", {})[fingerprint] = {
+        "id": folder.name,
+        "inventory": inventory,
+        "stats": stats,
+    }
+
+
+def restore_offline(q, e, attempt, entry, fingerprint, *, replace=False):
+    from .checkpoints import seal
+
+    dest = Path(e["arms"]["A"]["cache"])
+    resources.verify(q, dest)
+    for producer, ref in candidates(q, "shared_offline", fingerprint, "offline"):
+        folder = directory(q, "offline", ref)
+        info = {}
+        try:
+            cache_stats.validate(ref["stats"])
+            if replace and any(p.name != ".pr-bench-owner" for p in dest.iterdir()):
+                resources.quarantine(q, dest, attempt)
+            snapshots.duplicate(
+                folder / "data", dest, e["cache"]["allow_copy_fallback"], info, expected=ref["inventory"]
+            )
+            entry.update(
+                offline=ref["stats"], ready=False, reuse_offline=True, initialized=True, cache=seal(dest)
+            )
+        except (OSError, ValueError) as exc:
+            if any(p.name != ".pr-bench-owner" for p in dest.iterdir()):
+                resources.quarantine(q, dest, attempt)
+            attempt.setdefault("checkpoint_events", []).append(f"A offline snapshot rejected · {exc}")
+            continue
+        attempt.setdefault("cache_reuse", {})["A"] = info | {
+            "source": producer,
+            "preparation": "offline",
+            "fingerprint": fingerprint,
+        }
+        return True
+    return False
 
 
 def evidence(q, producer, entry):
@@ -441,7 +509,11 @@ def clean(q, dry):
 
     if any(j["state"] not in FINAL for j in q.jobs.values()):
         return
-    for kind, flag in (("build", "build_artifacts"), ("baseline", "shader_caches")):
+    for kind, flag in (
+        ("build", "build_artifacts"),
+        ("offline", "shader_caches"),
+        ("baseline", "shader_caches"),
+    ):
         if any(not e["cleanup"][flag] for e in q.spec["experiments"] if "skip" not in e):
             continue
         folder = root(q, kind)

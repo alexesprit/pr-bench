@@ -195,6 +195,8 @@ def attempt_lines(a, index, key):
         lines.append(f"- Build {arm} · {decision['status']} · {short(detail)}")
     if snapshot := a.get("baseline_snapshot"):
         lines.append(f"- Validated A snapshot · {snapshot['status']} · {fmt(snapshot.get('seconds'))} s")
+    if snapshot := a.get("offline_snapshot"):
+        lines.append(f"- Offline A snapshot · {snapshot['status']} · {fmt(snapshot.get('seconds'))} s")
     for arm, build in a.get("compilers", {}).items():
         lines.append(
             f"- [{arm} Cargo]({root}/{arm}-cargo.log) · {build['jobs']} jobs · "
@@ -291,7 +293,7 @@ def attempt_lines(a, index, key):
                 ("cleanup", "cleanup"),
             )
         ),
-        "\nWithin warm adapter (estimated seconds) · shader prewarm "
+        "\nPreparation phases (estimated seconds) · shader prewarm "
         + fmt(durations.get("shader_prewarm"))
         + " (translation "
         + fmt(durations.get("shader_translation"))

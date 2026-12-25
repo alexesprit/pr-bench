@@ -43,6 +43,7 @@ class Parallel(unittest.TestCase):
             self.e["arms"][k] = {
                 "tree": str(tree),
                 "revision": "fixture",
+                "runtime": "rosetta",
                 "env": {"CARGO_TARGET_DIR": str(tree / "target")},
             }
 

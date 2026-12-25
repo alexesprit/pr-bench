@@ -366,12 +366,14 @@ class Live:
         return files
 
     def build(self, e, a, raw, key, *, compiled=False):
+        from .shared import build_arm
+
         native = a["runtime"] != "rosetta"
         cc = "arm64ec-w64-mingw32-clang" if native else "x86_64-w64-mingw32-gcc"
         compiler = shutil.which(cc, path=clean_env()["PATH"])
         if compiler is None:
             raise Halt(f"install {cc} and add it to PATH")
-        env = a["env"] | {"WINMAC_BUILD_FSR4": "1" if a["env"].get("WINMAC_FSR4_ROOT") else "0"}
+        env = build_arm(a)["env"] | {"WINMAC_BUILD_FSR4": "1" if a["env"].get("WINMAC_FSR4_ROOT") else "0"}
         require(
             self.process(
                 ["sh", "tools/macos/metal-bridge.sh", "target/" + env["BRIDGE_DIR"], compiler],
@@ -391,12 +393,55 @@ class Live:
         require(rc == 0, f"{key} build failed")
         return self.verify(e, a)
 
+    def prewarm(self, e, a, record, build):
+        """Run the pinned runner's offline function to completion before live launch."""
+        dest = Path(record["path"])
+        require(self.verify(e, a) == build, "artifacts changed before offline prewarm")
+        dest.mkdir()
+        env = a["env"] | pipelines.options(e)
+        for flag, field in (
+            ("_WINMAC_WIN_BUILT", "reuse_windows_build"),
+            ("_WINMAC_NATIVE_BUILT", "native_helper"),
+        ):
+            if a.get(field):
+                env[flag] = "1"
+        script = """
+import os, runpy, sys
+from pathlib import Path
+
+runner, repo, game, dest, cache = map(Path, sys.argv[1:])
+offline = runpy.run_path(str(runner))["run_offline_prewarm"]
+ok = offline(repo / "tools/macos/repro-native.sh", repo, game, dest, cache, os.environ.copy())
+raise SystemExit(0 if ok is True else 1)
+"""
+        args = [
+            sys.executable,
+            "-c",
+            script,
+            str(paths.machine.runner),
+            a["tree"],
+            a["game"],
+            str(dest),
+            a["cache"],
+        ]
+        with timed(record, "shader_prewarm"):
+            rc = self.process(
+                args, a | {"env": env}, dest.with_suffix(".offline.log"), dest, jobs=e["prewarm_jobs"]
+            )
+        if rc:
+            raise RunnerFailure(f"offline shader prewarm exited {rc}")
+        require(self.verify(e, a) == build, "artifacts changed during offline prewarm")
+        verify_prewarm(dest, record, e["prewarm_jobs"])
+
     def launch(self, e, a, record, build):
         dest = Path(record["path"])
         warm = record["warm"]
         args = command(self.q.spec, e, a, dest, warm)
-        if record.get("reuse_offline"):
-            args[args.index("--prewarm") + 1] = "off"
+        prewarmed = record.get("reuse_offline") or record.get("offline_valid")
+        prewarm_arg = args.index("--prewarm") + 1
+        if prewarmed:
+            args[prewarm_arg] = "off"
+        record["adapter_prewarm"] = args[prewarm_arg] == "always"
 
         def check_build(when):
             actual = self.verify(e, a)
@@ -428,7 +473,11 @@ class Live:
         try:
             with timed(record, "warm_adapter" if warm else "scored"):
                 rc = record["exit"] = self.process(
-                    args, a, dest.with_suffix(".log"), dest, jobs=e["prewarm_jobs"] if warm else None
+                    args,
+                    a,
+                    dest.with_suffix(".log"),
+                    dest,
+                    jobs=e["prewarm_jobs"] if warm and not prewarmed else None,
                 )
         except Halt as exc:
             if "exit" in self.last:
@@ -443,7 +492,7 @@ class Live:
             if warm:
                 warm_phases(record, dest)
                 if (
-                    not record.get("reuse_offline")
+                    not prewarmed
                     and self.last.get("teardown")
                     and all((dest / f"prewarm-{mode}.log").is_file() for mode in ("only", "recent"))
                 ):

@@ -48,6 +48,7 @@ def activity(raw, stage, step, run, now):
             paths.extend(
                 dest / name for name in ("prewarm-only.log", "prewarm-recent.log", "warmup-1/winmac.log")
             )
+            paths.append(dest.with_suffix(".offline.log"))
         paths.append(dest / "winmac.log")
     else:
         return []

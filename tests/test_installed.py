@@ -39,6 +39,7 @@ if (Path.home() / "exercise-shared").exists():
     seeds.capacity = lambda: False
     shared.build_key = lambda e, arm: shared.key(shared.build_contract(e, arm) | {"fixture_tools": "v1"})
     original = live.Live.launch
+    offline = live.Live.prewarm
 
     def launch(self, e, arm, record, build):
         trigger = Path.home() / "interrupt-once"
@@ -48,6 +49,13 @@ if (Path.home() / "exercise-shared").exists():
         return original(self, e, arm, record, build)
 
     live.Live.launch = launch
+
+    def prewarm(self, e, arm, record, build):
+        if e["id"] == "first" and (Path.home() / "interrupt-offline").exists():
+            raise KeyboardInterrupt
+        return offline(self, e, arm, record, build)
+
+    live.Live.prewarm = prewarm
 """
 
 BRIDGE = """#!/bin/sh
@@ -81,6 +89,18 @@ def resolve_track_path(spec, tracks):
 def load_track(path, tracks):
     return [SimpleNamespace(env={{}}, **tomllib.loads(path.read_text()))]
 
+def run_offline_prewarm(repro, repo, game, run_dir, cache_dir, base_env):
+    sys.path.insert(0, {tests!r})
+    from test_bench import fake_prewarm
+    jobs = {{}}
+    for phase in ("only", "recent"):
+        data = subprocess.check_output(["bash", "fixture"], env=dict(base_env, WINMAC_PREWARM=phase), text=True)
+        jobs[phase] = int(data)
+    fake_prewarm(cache_dir, run_dir, jobs)
+    if (Path.home() / "failed-offline").exists() and run_dir.parent.parent.name == "first":
+        return False
+    return True
+
 if __name__ == "__main__":
     sys.path.insert(0, {tests!r})
     from test_bench import fake_runner
@@ -95,6 +115,12 @@ if __name__ == "__main__":
     if (Path.home() / "force-cold").exists() and dest.parent.parent.name == "second" and dest.name == "A1":
         mode = "cold"
     if (Path.home() / "gpu-reset").exists() and dest.name == "B2":
+        mode = "reset"
+    if (Path.home() / "fault-first-live").exists() and dest.parent.parent.name == "first" and dest.name.startswith("A-prep"):
+        assert opt("prewarm") == "off"
+        archive = Path(opt("cache-dir")) / "metal-cache-m4-v2-f1010-fixture/pipelines-g-00.metallib"
+        assert archive.read_text() == "offline verified"
+        archive.write_text("private failed warmup")
         mode = "reset"
     jobs = None
     if opt("prewarm") == "always":
@@ -412,13 +438,77 @@ experiments:
         )
 
     def test_shared_queue_incompatible_inputs(self):
-        folder, _ = self.shared_config('    env: {WINMAC_FRAME_RATE: "90"}\n')
+        folder, _ = self.shared_config('    env: {WINMAC_CONSERVATIVE_GRID: "1"}\n')
+        self.invoke(self.other, "resume")
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        second = jobs["second"]["attempts"][0]
+        self.assertEqual(second["build_reuse"]["A"]["status"], "reused")
+        self.assertEqual(second["runs"][0]["label"], "A-prep1")
+        self.assertEqual(jobs["third"]["attempts"][0]["build_reuse"]["A"]["status"], "reused")
+        self.assertEqual(len(list((folder / "raw").rglob("A-build.log"))), 1)
+        self.assertEqual(len(list((folder / "raw" / "second").rglob("A-prep*.offline.log"))), 1)
+
+    def test_shared_queue_incompatible_build_inputs(self):
+        folder, _ = self.shared_config('    env: {WINMAC_DXC_JOBS: "2"}\n')
         self.invoke(self.other, "resume")
         jobs = json.loads((folder / "results.json").read_text())["jobs"]
         second = jobs["second"]["attempts"][0]
         self.assertEqual(second["build_reuse"]["A"]["status"], "build")
-        self.assertEqual(second["runs"][0]["label"], "A-prep1")
-        self.assertEqual(jobs["third"]["attempts"][0]["build_reuse"]["A"]["status"], "reused")
+        self.assertTrue(list((folder / "raw" / "second").rglob("A-prep*.offline.log")))
+
+    def test_shared_offline_is_reused_then_upgraded_to_live_ready(self):
+        folder, plan = self.shared_config()
+        (self.home / "fault-first-live").touch()
+        (self.home / "interrupt-once").touch()
+        self.invoke(self.other, "resume", expected=130)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual([job["state"] for job in jobs.values()], ["failed", "interrupted", "pending"])
+        source = jobs["first"]["attempts"][0]
+        (offline,) = source["shared_offline"].values()
+        self.assertNotIn("shared_baseline", source)
+        cache = Path(plan["experiments"][0]["arms"]["A"]["cache"].format(attempt=1))
+        retained = cache.parents[2] / "shared" / "offline" / offline["id"] / "data"
+        archive = retained / "metal-cache-m4-v2-f1010-fixture/pipelines-g-00.metallib"
+        self.assertEqual(archive.read_text(), "offline verified")
+        self.assertFalse((retained / ".bench-warm.json").exists())
+        preview = self.invoke(self.other, "clean", "--dry-run")
+        self.assertNotIn("shared offline", preview)
+        self.assertNotIn("shared build", preview)
+        before = list((folder / "raw").rglob("A-prep*.offline.log"))
+        self.assertEqual(len(before), 1)
+        self.invoke(self.other, "resume", expected=1)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual([job["state"] for job in jobs.values()], ["failed", "completed", "completed"])
+        self.assertEqual(list((folder / "raw").rglob("A-prep*.offline.log")), before)
+        self.assertEqual(len(list((folder / "raw").rglob("A-build.log"))), 1)
+        second = jobs["second"]["attempts"][0]
+        self.assertEqual(second["cache_reuse"]["A"]["preparation"], "offline")
+        self.assertTrue(second["runs"][0]["valid"])
+        self.assertIn("shared_baseline", second)
+        self.assertEqual(jobs["third"]["attempts"][0]["cache_reuse"]["A"]["source"], "second")
+        self.assertFalse(
+            any(run["warm"] and run["label"].startswith("A") for run in jobs["third"]["attempts"][0]["runs"])
+        )
+        self.assertEqual(archive.read_text(), "offline verified")
+
+    def test_failed_offline_cannot_publish_baseline_snapshot(self):
+        folder, _ = self.shared_config()
+        (self.home / "failed-offline").touch()
+        self.invoke(self.other, "resume", expected=1)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual(jobs["first"]["state"], "failed")
+        first = jobs["first"]["attempts"][0]
+        self.assertNotIn("shared_offline", first)
+        self.assertNotIn("shared_baseline", first)
+        self.assertTrue(list((folder / "raw" / "second").rglob("A-prep*.offline.log")))
+
+    def test_interrupted_offline_cannot_publish_baseline_snapshot(self):
+        folder, _ = self.shared_config()
+        (self.home / "interrupt-offline").touch()
+        self.invoke(self.other, "resume", expected=130)
+        jobs = json.loads((folder / "results.json").read_text())["jobs"]
+        self.assertEqual(jobs["first"]["state"], "interrupted")
+        self.assertNotIn("shared_offline", jobs["first"]["attempts"][0])
 
     def test_shared_queue_cold_clone(self):
         folder, _ = self.shared_config()

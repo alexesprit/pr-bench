@@ -10,6 +10,7 @@ from pathlib import Path
 from . import live
 from .failures import Halt, RunnerFailure
 from .plan import COMPILE, digest
+from .shared import build_arm
 
 
 def check_targets(e):
@@ -113,7 +114,7 @@ def compile_pair(runner, e, raw, attempt):
                     raise Halt("parallel compilation timeout")
                 if not processes:
                     for k, arm in tasks.items():
-                        env = live.process_env(arm) | {"CARGO_BUILD_JOBS": str(jobs)}
+                        env = live.process_env(build_arm(arm)) | {"CARGO_BUILD_JOBS": str(jobs)}
                         with logs[k].open("xb") as log:
                             proc = subprocess.Popen(
                                 [

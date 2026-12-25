@@ -95,7 +95,7 @@ def workload(e, a, meta, log, warm, record):
     require(
         policy["cache_dir"] == a["cache"]
         and policy["max_warm_passes"] == int(warm)
-        and policy["would_offline_prewarm"] == (warm and not record.get("reuse_offline"))
+        and policy["would_offline_prewarm"] == record["adapter_prewarm"]
         and policy["would_live_warmup"] == warm,
         "cache policy drift",
     )

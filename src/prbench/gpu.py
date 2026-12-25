@@ -54,6 +54,7 @@ def _confirmation(record):
         root / "warmup-1" / "winmac.log",
         root / "prewarm-only.log",
         root / "prewarm-recent.log",
+        root.with_suffix(".offline.log"),
         root.with_suffix(".log"),
     ):
         if not log.is_file():
