@@ -225,6 +225,31 @@ def fingerprint(rows):
     }
 
 
+def check_tooling(q, *, accept_cli_update=False):
+    current = fingerprint(q.spec["experiments"])
+    update = max(
+        (job["recovery_tools"] for job in q.jobs.values() if "recovery_tools" in job),
+        key=lambda record: record["at"],
+        default=None,
+    )
+    authorized = q.spec["tools"] if update is None else update["tools"]
+    if current == authorized:
+        return current
+    if accept_cli_update:
+        package = Path(__file__).parent
+        cli_files = {str(path) for pattern in ("*.py", "*.bash") for path in package.glob(pattern)}
+        locked = q.spec["tools"]
+        if current.keys() == locked.keys() and current["files"].keys() == locked["files"].keys():
+            unchanged = {key: value for key, value in current.items() if key != "files"}
+            if unchanged == {key: value for key, value in locked.items() if key != "files"} and all(
+                value == locked["files"][path]
+                for path, value in current["files"].items()
+                if path not in cli_files
+            ):
+                return current
+    require(False, "locked tooling changed")
+
+
 def effective(a, tree, cache, build_tools):
     m = local.machine
     native = a["runtime"] != "rosetta"

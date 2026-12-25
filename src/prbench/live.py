@@ -13,8 +13,8 @@ from pathlib import Path
 from . import cache_stats, paths, pipelines, title_data
 from .config import require
 from .evidence import evaluate
-from .failures import ANSI, FAULT, RunnerFailure, inspect_run
-from .plan import PREWARM_HOOK, clean_env, digest, fingerprint, verify_wine
+from .failures import ANSI, FAULT, UNSAFE, GPUFailure, RunnerFailure, inspect_run
+from .plan import PREWARM_HOOK, check_tooling, clean_env, digest, verify_wine
 from .resources import verify
 from .revisions import git, out
 from .state import Halt
@@ -178,15 +178,19 @@ def verify_prewarm(dest, record, expected):
 
 
 def scan(paths, offsets):
+    fault = None
     for path in paths:
         if path.is_file():
             with path.open("rb") as f:
                 f.seek(offsets.get(path, 0))
                 for line in f:
-                    if m := FAULT.search(ANSI.sub("", line.decode(errors="replace"))):
+                    line = ANSI.sub("", line.decode(errors="replace"))
+                    if m := UNSAFE.search(line):
                         return f"{m[0][:160]} in {path}"
+                    if fault is None and (m := FAULT.search(line)):
+                        fault = f"{m[0][:160]} in {path}"
                 offsets[path] = max(0, f.tell() - 512)
-    return None
+    return fault
 
 
 @contextmanager
@@ -225,7 +229,7 @@ class Live:
                 self.power = current
             if current != self.power:
                 raise Halt("power mode changed")
-            require(fingerprint(self.q.spec["experiments"]) == self.q.spec["tools"], "locked tooling changed")
+            check_tooling(self.q)
             first = next(e for e in self.q.spec["experiments"] if "skip" not in e)
             verify_wine(paths.machine.wine, native=first["arms"]["A"]["runtime"] != "rosetta")
         except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
@@ -257,6 +261,8 @@ class Live:
                 )
             ]
         fault = None
+        unsafe = None
+        gpu_seen = None
         offsets = {}
         start = time.monotonic()
         next_update = start + 30
@@ -283,9 +289,16 @@ class Live:
             with monitor(proc):
                 while proc.poll() is None:
                     self.q.check_lock(self.lease)
-                    fault = fault or scan(paths, offsets)
+                    observed = scan(paths, offsets)
+                    if observed:
+                        if UNSAFE.search(observed):
+                            unsafe = unsafe or observed
+                        else:
+                            fault = fault or observed
+                            if gpu_seen is None:
+                                gpu_seen = time.monotonic()
                     if sample():
-                        fault = fault or "serious thermal pressure"
+                        unsafe = unsafe or "serious thermal pressure"
                     now = time.monotonic()
                     if not self.q.refresh and now >= next_update:
                         print(
@@ -297,23 +310,32 @@ class Live:
                         next_update = now + 30
                     if now - start > 7200:
                         raise Halt(f"process timeout, inspect pid {proc.pid} before recovery")
-                    # Only interrupt the adapter while its runner owns a live pass.
-                    # Let builds and offline prewarm reach a safe boundary.
-                    if (self.stopped or fault) and dest and not sent and any(dest.rglob("run-meta.json")):
+                    # Give the runner watchdog time to save its diagnostic metadata.
+                    live_pass = dest and any(dest.rglob("run-meta.json"))
+                    watchdog_expired = gpu_seen is not None and now - gpu_seen >= 30
+                    if dest and not sent and ((live_pass and (self.stopped or unsafe)) or watchdog_expired):
                         proc.send_signal(signal.SIGINT)
                         sent = True
                     try:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         pass
-                fault = fault or scan(paths, offsets)
+                observed = scan(paths, offsets)
+                if observed and UNSAFE.search(observed):
+                    unsafe = unsafe or observed
+                else:
+                    fault = fault or observed
         self.last["exit"] = proc.returncode
-        if fault:
-            self.last["fault"] = fault
+        if unsafe or fault:
+            self.last["fault"] = unsafe or fault
         self.last["survivor_pids"] = survivor_pids(log) if dest else []
         self.last["teardown"] = idle(proc.pid, a["game"], self.last["survivor_pids"])
+        if unsafe:
+            raise Halt(unsafe)
         if fault:
-            raise Halt(fault)
+            if not dest:
+                raise Halt(fault)
+            raise GPUFailure(fault)
         if self.stopped and proc.returncode:
             raise KeyboardInterrupt
         if not self.stopped:
@@ -415,7 +437,7 @@ class Live:
                     inspect_run(dest, record, record["exit"])
                 except (Halt, RunnerFailure, OSError) as cause:
                     if str(exc) != str(cause):
-                        raise Halt(f"{exc} · {cause}") from exc
+                        raise type(exc)(f"{exc} · {cause}") from exc
             raise
         finally:
             if warm:
@@ -423,7 +445,7 @@ class Live:
                 if (
                     not record.get("reuse_offline")
                     and self.last.get("teardown")
-                    and (dest / "warmup-1/run-meta.json").is_file()
+                    and all((dest / f"prewarm-{mode}.log").is_file() for mode in ("only", "recent"))
                 ):
                     try:
                         verify_prewarm(dest, record, e["prewarm_jobs"])

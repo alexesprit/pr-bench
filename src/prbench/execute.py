@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import builds, checkpoints, gpu, pipelines, recovery, resources, seeds, shared
 from .config import require
-from .failures import RunnerFailure, diagnostic
+from .failures import GPUFailure, RunnerFailure, diagnostic
 from .live import Live, idle
 from .progress import display
 from .report import analyze, complete, measured, report
@@ -309,20 +309,20 @@ def measure(q, e, attempt, live):
         before = len(attempt["runs"])
         try:
             launch(label, warm, f"-retry{restart}" if restart and not warm else "")
-        except Halt as exc:
+        except GPUFailure as exc:
             if len(attempt["runs"]) == before:
                 raise
             record = attempt["runs"][-1]
             if record["label"] != label or record.get("valid") or not (proof := gpu.confirmation(record)):
                 raise
             event = recovery.new_event(q, e, attempt, record, proof)
-            f = failure(attempt, job, exc, "GPU reset", live)
+            f = failure(attempt, job, exc, proof["classification"], live)
             f.update(
                 gpu_event=event["number"],
                 retries=event["number"] - 1,
                 decision="sequence rejected · verifying GPU",
             )
-            q.save(key, "checking", "GPU reset / access revoked")
+            q.save(key, "checking", proof["classification"])
             recovery.recover(q, e, attempt, live)
             q.save(key, "checking", "recheck prepared arms")
             ready = checkpoints.restore(q, job, e, attempt, live)

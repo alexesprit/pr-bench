@@ -44,6 +44,11 @@ def parse():
     recover.add_argument(
         "--check", action="store_true", help="audit retained preparation without Wine or gameplay"
     )
+    recover.add_argument(
+        "--accept-cli-update",
+        action="store_true",
+        help="allow changed CLI code with all other locked inputs intact",
+    )
     sub.add_parser("clean").add_argument("--dry-run", action="store_true")
     seed = sub.add_parser("seed").add_subparsers(dest="action", required=True)
     seed.add_parser("list")
@@ -171,7 +176,9 @@ def main():
             if cmd != "report":
                 paths.check_plan(q.spec)
             if cmd == "recover":
-                recovery.authorize(q, args.experiment, lease, args.check)
+                recovery.authorize(
+                    q, args.experiment, lease, args.check, accept_cli_update=args.accept_cli_update
+                )
                 if args.check:
                     print("Offline audit only · Wine / Metal 4 health check still required")
                     return 0

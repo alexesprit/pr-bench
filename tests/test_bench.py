@@ -1,6 +1,7 @@
 """Offline integration using temporary Git history, synthetic flights and a synthetic scorer."""
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -275,6 +276,32 @@ class Bench(unittest.TestCase):
                 raise state.Halt("IOGPU access denied")
             if mode == "stop":
                 raise KeyboardInterrupt
+            if mode in ("warm-metal", "offline-metal", "scored-metal"):
+                if mode == "warm-metal":
+                    with log.open("w") as stream, contextlib.redirect_stdout(stream):
+                        fake_runner(args, a, dest, None, jobs)
+                    folder = dest / "warmup-1"
+                    (folder / "run-meta.json").write_text(
+                        '{"abort_reason":"gpu_fault:MTL4CommandQueueErrorDomain"}'
+                    )
+                    (folder / "winmac.log").write_text(
+                        "mtl4 submit failed: domain=MTL4CommandQueueErrorDomain code=1 iogpu=2"
+                    )
+                else:
+                    dest.mkdir()
+                    if mode == "offline-metal":
+                        (dest / "prewarm-only.log").write_text(
+                            "MTLCommandBufferErrorDomain: command buffer failed"
+                        )
+                    else:
+                        (dest / "run-meta.json").write_text('{"abort_reason":')
+                        (dest / "winmac.log").write_text("MTLCommandBufferErrorDomain: command buffer failed")
+                log.write_text("runner failed")
+                obj.last = {
+                    "exit": 7,
+                    "teardown": {"agx_bytes": 1048576, "wine_idle": True, "processes_clear": True},
+                }
+                return 7
             if mode in ("reset", "reset-busy"):
                 dest.mkdir()
                 log.write_text("GPU/CRASH EARLY EXIT MTL4CommandQueueErrorDomain")
@@ -346,22 +373,21 @@ class Bench(unittest.TestCase):
         mock("prbench.plan.prerequisites", lambda *_: {})
         mock("prbench.live.verify_wine", lambda *_, **__: None)
         mock("prbench.live.shutil.which", lambda name, **_: name if name.endswith("-gcc") else None)
-        for mod in ("plan", "live"):
-            mock(
-                f"prbench.{mod}.fingerprint",
-                lambda rows: {
-                    "chip": "Fixture Silicon",
-                    "files": {
-                        str(self.base / "converter.dylib"): "fixture",
-                        str(self.base / "standard.dll"): live.digest(self.base / "standard.dll"),
-                        str(self.base / "preparation.dll"): live.digest(self.base / "preparation.dll"),
-                    },
-                    "ram": 48 * 2**30,
-                    "logical_cpus": 18,
-                    "macOS": "26.6.2",
-                    "runner": "780ed76be2f0a959bb4e86ccc864ddbc22c97ecc",
+        mock(
+            "prbench.plan.fingerprint",
+            lambda rows: {
+                "chip": "Fixture Silicon",
+                "files": {
+                    str(self.base / "converter.dylib"): "fixture",
+                    str(self.base / "standard.dll"): live.digest(self.base / "standard.dll"),
+                    str(self.base / "preparation.dll"): live.digest(self.base / "preparation.dll"),
                 },
-            )
+                "ram": 48 * 2**30,
+                "logical_cpus": 18,
+                "macOS": "26.6.2",
+                "runner": "780ed76be2f0a959bb4e86ccc864ddbc22c97ecc",
+            },
+        )
         mock("prbench.live.Live.process", fake_cmd)
         mock("prbench.live.power", lambda: "AC")
         mock("prbench.live.idle", lambda *_: None)
@@ -592,6 +618,81 @@ class Bench(unittest.TestCase):
         self.assertNotIn("published_seed", job)
         self.assertIn("readback passed", (q.folder / "summary.md").read_text())
         self.assertTrue(all(r["superseded"] for r in attempt["runs"][2:5]))
+
+    def test_gpu_queue_error_in_baseline_warmup_reuses_offline_preparation(self):
+        self.gpu_fixture()
+        self.mode = {("pr-1", "A-prep1"): "warm-metal"}
+        q = state.create(self.config({"pr": 1}))
+        self.assertEqual(execute.execute(q, self.lease), 0)
+        job = q.jobs["pr-1"]
+        event = job["gpu_events"][0]
+        self.assertEqual(event["classification"], "GPU execution failure")
+        self.assertEqual(event["side"], "A")
+        self.assertIn("iogpu=2", event["evidence"])
+        first, second = job["attempts"][0]["runs"][:2]
+        self.assertFalse(first["valid"])
+        self.assertTrue(second["reuse_offline"])
+        self.assertEqual(self.calls.count("A-build"), 1)
+
+    def test_gpu_failure_in_offline_prewarm_repeats_incomplete_preparation(self):
+        self.gpu_fixture()
+        self.mode = {("pr-1", "A-prep1"): "offline-metal"}
+        q = state.create(self.config({"pr": 1}))
+        self.assertEqual(execute.execute(q, self.lease), 0)
+        attempt = q.jobs["pr-1"]["attempts"][0]
+        self.assertTrue(attempt["quarantined"])
+        self.assertFalse(attempt["runs"][1].get("reuse_offline", False))
+        self.assertEqual(self.probe.call_count, 1)
+
+    def test_gpu_failure_with_incomplete_metadata_restarts_abba(self):
+        self.gpu_fixture()
+        self.mode = {("pr-1", "B2"): "scored-metal"}
+        q = state.create(self.config({"pr": 1}))
+        self.assertEqual(execute.execute(q, self.lease), 0)
+        attempt = q.jobs["pr-1"]["attempts"][0]
+        self.assertEqual([r["label"] for r in execute.measured(attempt)], ["A1", "B1", "B2", "A2"])
+        self.assertTrue(all(r["superseded"] for r in attempt["runs"][2:5]))
+        self.assertEqual(self.calls.count("B-prep1"), 1)
+        self.assertEqual(self.probe.call_count, 1)
+
+    def test_gpu_baseline_retry_exhaustion_reports_baseline_and_continues(self):
+        self.gpu_fixture()
+        self.mode = {("pr-1", label): "warm-metal" for label in ("A-prep1", "A-prep2")}
+        q = state.create(self.config({"pr": 1}, {"pr": 2}))
+        self.assertEqual(execute.execute(q, self.lease), 1)
+        job = q.jobs["pr-1"]
+        self.assertEqual(q.jobs["pr-2"]["state"], "completed")
+        self.assertIn("baseline A GPU failure", job["attempts"][0]["error"])
+        self.assertNotIn("comparison", job["attempts"][0])
+        self.assertNotIn("shared_baseline", job["attempts"][0])
+        self.assertEqual(self.probe.call_count, 2)
+
+    def test_recover_stopped_gpu_failure_across_cli_update(self):
+        self.gpu_fixture()
+        self.mode = {("pr-1", "A-prep1"): "warm-metal"}
+        fingerprint = execute.recovery.plan.fingerprint([])
+        internal = str(Path(execute.__file__))
+        fingerprint["files"][internal] = "original CLI"
+        with patch("prbench.plan.fingerprint", side_effect=lambda _: copy.deepcopy(fingerprint)):
+            q = state.create(self.config({"pr": 1}))
+            with patch("prbench.gpu.confirmation", return_value=None), self.assertRaises(state.Halt):
+                execute.execute(q, self.lease)
+            previous = (q.folder / "plan.lock.json").read_bytes()
+            fingerprint["files"][internal] = "updated CLI"
+            with self.assertRaisesRegex(ValueError, "locked tooling changed"):
+                execute.recovery.authorize(q, "pr-1", self.lease, True)
+            execute.recovery.authorize(q, "pr-1", self.lease, True, accept_cli_update=True)
+            self.assertNotIn("gpu_events", q.jobs["pr-1"])
+            fingerprint["runner"] = "changed runner"
+            with self.assertRaisesRegex(ValueError, "locked tooling changed"):
+                execute.recovery.authorize(q, "pr-1", self.lease, True, accept_cli_update=True)
+            fingerprint["runner"] = q.spec["tools"]["runner"]
+            execute.recovery.authorize(q, "pr-1", self.lease, False, accept_cli_update=True)
+            self.mode.clear()
+            self.assertEqual(execute.execute(state.Queue(), self.lease), 0)
+            self.assertEqual((q.folder / "plan.lock.json").read_bytes(), previous)
+            self.assertEqual(self.probe.call_count, 1)
+            self.assertEqual(self.calls.count("A-build"), 1)
 
     def test_gpu_unstable_skip(self):
         self.gpu_fixture()

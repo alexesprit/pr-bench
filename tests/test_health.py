@@ -4,10 +4,10 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from prbench import live
-from prbench.failures import Halt, RunnerFailure, inspect_run
+from prbench.failures import GPUFailure, Halt, RunnerFailure, inspect_run
 
 
 class Health(unittest.TestCase):
@@ -96,3 +96,33 @@ class Health(unittest.TestCase):
             with self.assertRaisesRegex(Halt, "gpu_errors"):
                 inspect_run(dest, {}, 1)
             self.assertIn("gpu_errors=1", live.scan([log], {}))
+
+    def test_watchdog_allows_runner_to_write_gpu_abort_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dest = root / "A-prep1"
+            dest.mkdir()
+            meta = dest / "run-meta.json"
+            meta.write_text('{"abort_reason":null}')
+            (dest / "winmac.log").write_text("MTL4CommandQueueErrorDomain code=1 iogpu=2")
+            runner = Mock(pid=123, returncode=7)
+            runner.poll.side_effect = [None, 7]
+            runner.wait.side_effect = lambda **_: meta.write_text(
+                '{"abort_reason":"gpu_fault:MTL4CommandQueueErrorDomain"}'
+            )
+            monitor = live.Live(Mock(refresh=True), 42)
+            with (
+                patch.object(monitor, "check"),
+                patch("prbench.live.thermal", return_value=0),
+                patch("prbench.live.subprocess.Popen", return_value=runner),
+                self.assertRaises(GPUFailure),
+            ):
+                monitor.process(
+                    ["fixture"],
+                    {"tree": root, "game": "fixture.exe", "env": {}},
+                    dest.with_suffix(".log"),
+                    dest,
+                )
+            runner.send_signal.assert_not_called()
+            self.assertIn("gpu_fault:", meta.read_text())
+            self.assertTrue(monitor.last["teardown"]["processes_clear"])

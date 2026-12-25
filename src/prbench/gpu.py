@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .failures import FAULT, Halt
+from .failures import ANSI, FAULT, GPU_FAULT, UNSAFE, Halt
 from .live import idle
 from .plan import WINMAC_HELPERS, clean_env, digest
 from .title_data import windows
@@ -21,7 +21,7 @@ KERNEL = re.compile(
 
 
 def confirmation(record):
-    """Record confirmed faults even when teardown prevents recovery."""
+    """Identify GPU execution failures independently of teardown and runner metadata."""
     try:
         return _confirmation(record)
     except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
@@ -36,29 +36,46 @@ def _confirmation(record):
         and teardown.get("processes_clear") is True
         and type(teardown.get("agx_bytes")) is int
         and 0 <= teardown.get("agx_bytes", -1) < 3_000_000_000
-        and process.get("exit") == 1
+        and type(process.get("exit")) is int
     )
     root = Path(record["path"])
+    abort = ""
+    metadata_error = None
     for folder in (root, root / "warmup-1"):
         meta = folder / "run-meta.json"
-        if not meta.is_file():
+        if meta.is_file():
+            try:
+                abort = json.loads(meta.read_text()).get("abort_reason") or abort
+            except (ValueError, AttributeError, TypeError) as exc:
+                metadata_error = exc
+    result = None
+    for log in (
+        root / "winmac.log",
+        root / "warmup-1" / "winmac.log",
+        root / "prewarm-only.log",
+        root / "prewarm-recent.log",
+        root.with_suffix(".log"),
+    ):
+        if not log.is_file():
             continue
-        abort = json.loads(meta.read_text()).get("abort_reason") or ""
-        if not abort.startswith("gpu_fault:") or not re.search(
-            r"MTL4CommandQueueErrorDomain|iogpu|gpu ?reset|access.revoked", abort[10:], re.IGNORECASE
-        ):
-            continue
-        log = folder / "winmac.log"
         with log.open(errors="replace") as stream:
             for line in stream:
-                if RESET.search(line):
-                    return {
+                line = ANSI.sub("", line)
+                if UNSAFE.search(line):
+                    return None
+                if GPU_FAULT.search(line) and (result is None or RESET.search(line)):
+                    result = {
+                        "classification": "GPU reset / access revoked"
+                        if RESET.search(line)
+                        else "GPU execution failure",
                         "abort": abort,
                         "log": str(log),
                         "evidence": line.strip()[:500],
                         "teardown_verified": verified,
                     }
-    return None
+    if result is None and metadata_error is not None:
+        raise metadata_error
+    return result
 
 
 def kernel(start, token=None):

@@ -21,7 +21,7 @@ You can run the installed entry point from any directory. Run `.venv/bin/python 
 - Apple Silicon macOS with native arm64 Python, Git 2.31+, Xcode Command Line Tools and the toolchain required by the selected WinMac revisions. Install the required Rust toolchain and `x86_64-pc-windows-gnullvm` target. Put Homebrew, Cargo, Rust and the Windows bridge compiler on `PATH`. The bridge and Windows linker use Homebrew `mingw-w64`, `llvm` and `lld`.
 - A compatible, signed WinMac Wine installation, the arm64-capable Metal Shader Converter library, a **dedicated benchmark Wine prefix**, and your own game executable and title data. Set up the runtime using WinMac's upstream documentation before configuring the tool. Rosetta builds require Rosetta 2 and `x86_64-w64-mingw32-gcc`. Native Wine is experimental and requires macOS 27+, the corresponding CrossArchitecture or FEX runtime, and `arm64ec-w64-mingw32-clang`. Use one Wine architecture per machine configuration.
 - Install winmac-bench-macos at `780ed76be2f0a959bb4e86ccc864ddbc22c97ecc` and provide a compatible external VIrage mod pack or installation. The compatible local benchmark setup used VIrage v0.7.3 at `051e97eaab99fe924df185c4359494193c92dad2`. Supply track files and two prebuilt DLL selections, one for measurement and one that emits pipeline readiness evidence during preparation.
-- For FSR 4 workloads, provision its runtime using WinMac's instructions and set `paths.fsr4_root`. GPU reset recovery requires Rosetta, Metal 4, a Metal 4 SDK, MinGW and readable macOS unified logs. Recovery without positive probe evidence stops the queue.
+- For FSR 4 workloads, provision its runtime using WinMac's instructions and set `paths.fsr4_root`. GPU recovery requires Rosetta, Metal 4, a Metal 4 SDK, MinGW and readable macOS unified logs. Recovery without positive probe evidence stops the queue.
 - Budget for full Git object stores, up to two concurrent arm builds, private title data, caches and raw evidence. Live execution checks for 10 GiB of free space, AC power, thermal pressure, Wine processes and AGX memory. APFS on the same volume allows copy-on-write cache reuse.
 
 See [WinMac macOS setup](https://github.com/sahib453/WinMac/blob/main/docs/macos.md) and [the runner's requirements](https://github.com/dartersfloss/winmac-bench-macos/tree/780ed76be2f0a959bb4e86ccc864ddbc22c97ecc).
@@ -58,7 +58,7 @@ The Series X recipe retains a 1472×828 internal render at 2560×1440 output, Ba
 | `report` | Rebuild Markdown summaries and JSON evidence |
 | `resume` | Continue pending work after interruption |
 | `retry EXPERIMENT` | Re-run one experiment from its locked inputs, or replan a skipped revision |
-| `recover EXPERIMENT --check` | Audit the journal and retained preparation for a stopped GPU reset |
+| `recover EXPERIMENT --check` | Audit the journal and retained preparation for a stopped GPU failure |
 | `recover EXPERIMENT` | Verify teardown, run the GPU recovery gate, and restart the sequence if healthy |
 | `clean --dry-run` | Preview cleanup of owned resources |
 | `clean` | Apply cleanup policy while preserving raw evidence |
@@ -68,6 +68,10 @@ Add `--queue QUEUE_ID` before the command to select a saved queue. Each queue ha
 Preparation copies title data into each arm's workspace. Separate shader caches keep baseline and candidate writes isolated. Compatible builds and validated baseline preparation can be copied or cloned into fresh arm directories. Cache seeds import a unified benchmark cache, strip warm markers and require each destination to pass readiness checks. Use `seed list`, `seed inspect ID`, `seed create --help` and `seed remove ID --dry-run` to inspect and manage snapshots. APFS space savings depend on shared blocks. Cleanup output reports logical sizes, allocation estimates and observed free-space changes.
 
 Recoverable failures leave diagnostic evidence and allow healthy experiments to proceed. An interrupted or rejected measurement restarts from A1. The CLI can reuse preparation only after verifying its inputs and checksums. An unresolved fault, ambiguous teardown or changed environment stops execution. Close other Wine sessions before running. Use a fresh state directory for this version and archive any earlier state separately with its raw results.
+
+Recognized Metal and GPU execution errors can enter recovery during prewarm, live preparation, or measurement. Recovery verifies teardown, applies the configured cooldown, and requires a successful Wine/Metal readback and kernel log check. The default budget allows one retry per experiment. If a second failure clears the health gate, the queue moves on and reports the failed arm. An A failure leaves the candidate unevaluated. Later compatible experiments can reuse verified builds and any validated baseline snapshot. An incomplete baseline warmup cannot supply a shared snapshot.
+
+For a queue stopped by a GPU failure before a CLI update, use `recover EXPERIMENT --check --accept-cli-update` to audit the retained checkpoint and locked inputs without gameplay. Remove `--check` to authorize the installed CLI hashes in the queue journal and run recovery. Other locked inputs must still match, and the original plan stays immutable.
 
 ## Limitations and validation
 

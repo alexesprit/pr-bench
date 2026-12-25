@@ -9,6 +9,10 @@ class Halt(RuntimeError):
     """Unsafe to continue with the next experiment."""
 
 
+class GPUFailure(Halt):
+    """A GPU execution fault that requires verified recovery before continuing."""
+
+
 class RunnerFailure(ValueError):
     def __init__(self, reason, kind=None):
         super().__init__(reason)
@@ -17,14 +21,19 @@ class RunnerFailure(ValueError):
 
 # The runner also calls CPU exceptions "gpu_fault:<match>". Never treat
 # that prefix by itself as a device error or as evidence of a safe exit.
-FAULT = re.compile(
+GPU_FAULT = re.compile(
     r"iogpu(?:commandbuffer|[ =:]+[1-9]|.*(?:denied|not permitted|access|fault|reset|timeout))"
     r"|gpu[ -]?(?:reset|hang|fault|timeout)|gpu_(?:reset|hang|timeout)|gpu_errors[\"' :=]+[1-9]"
     r"|MTL4?CommandQueueErrorDomain|MTLCommandBuffer(?:StatusError|ErrorDomain)|command buffer failed"
-    r"|gpu_mem_ceiling|GPU MEM CEILING|GPU still holds|faulted.*iogpu"
+    r"|access[- ]revoked|faulted.*iogpu",
+    re.IGNORECASE,
+)
+UNSAFE = re.compile(
+    r"gpu_mem_ceiling|GPU MEM CEILING|GPU still holds"
     r"|failed (?:wine |process )?teardown|no space left on device|disk quota exceeded",
     re.IGNORECASE,
 )
+FAULT = re.compile(GPU_FAULT.pattern + "|" + UNSAFE.pattern, re.IGNORECASE)
 ACCESS = re.compile(
     r"unhandled exception 0xc0000005\b|\baccess violation\b|\bEXCEPTION_ACCESS_VIOLATION\b", re.IGNORECASE
 )
@@ -69,6 +78,7 @@ def inspect_run(dest, record, rc):
     aborts = []
     access_log = None
     errors = []
+    unreadable = None
     started = False
     evidence = record["diagnostics"] = []
     log = dest.with_suffix(".log")
@@ -98,21 +108,23 @@ def inspect_run(dest, record, rc):
                 elif data.get("overall", {}).get("gpu_errors") or any(
                     p.get("stats", {}).get("gpu_errors") for p in data.get("passes", [])
                 ):
-                    raise Halt(f"GPU errors in {path}")
-            except (ValueError, AttributeError, TypeError) as exc:
-                raise Halt(f"unreadable runner evidence {path}") from exc
+                    raise GPUFailure(f"GPU errors in {path}")
+            except (ValueError, AttributeError, TypeError):
+                unreadable = path
     record.update(abort=aborts[-1] if aborts else None, aborts=aborts, scenario_errors=errors)
     # The live monitor scans raw logs continuously. Recheck the diagnostic
     # artifacts on failure even when the adapter exited between samples.
     cpu = shader = watchdog = early = crash = confirmed_access = False
     for path in files:
-        if not path.is_file() or (path != log and not (rc or aborts or errors)):
+        if not path.is_file() or (path != log and not (rc or aborts or errors or unreadable)):
             continue
         with path.open(errors="replace") as stream:
             for line in stream:
                 line = ANSI.sub("", line)
-                if m := FAULT.search(line):
+                if m := UNSAFE.search(line):
                     raise Halt(f"{m[0]} in {path}")
+                if m := GPU_FAULT.search(line):
+                    raise GPUFailure(f"{m[0]} in {path}")
                 if CPU.search(line):
                     cpu = True
                     if path == access_log and ACCESS.search(line):
@@ -132,10 +144,14 @@ def inspect_run(dest, record, rc):
                     continue
                 if len(evidence) < 8:
                     evidence.append(f"{path.name} · {line.strip()[:240]}")
+    if unreadable:
+        raise Halt(f"unreadable runner evidence {unreadable}")
     timeout = False
     for reason in aborts:
-        if FAULT.search(reason):
+        if UNSAFE.search(reason):
             raise Halt(reason)
+        if GPU_FAULT.search(reason):
+            raise GPUFailure(reason)
         if reason.startswith("bench_error:"):
             errors.append(reason.partition(":")[2])
         elif reason in ("hard_deadline", "log_stall"):
