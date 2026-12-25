@@ -9,7 +9,7 @@ For each requested PR:
 - Read `pr-{number}-results.md`, `results.json`, `plan.lock.json`, and relevant diagnostic logs.
 - Read the upstream PR description, current revision, relevant code changes and existing discussion.
 - Verify the tested revisions, dependencies, effective settings and feature activation evidence.
-- Verify measurement validity against the benchmark's calibration and acceptance criteria.
+- Verify measurement validity against the benchmark's acceptance criteria and check whether the locked plan includes a screening threshold.
 - Check whether the PR has changed since testing. Clearly identify the tested commit if it differs from the current head.
 
 Do not rerun benchmarks unless explicitly requested.
@@ -24,7 +24,7 @@ Distinguish between:
 - Stability failure.
 - Inconclusive or invalid experiment.
 
-Never interpret a result below the calibrated noise threshold as a confirmed improvement or regression.
+Treat a valid comparison without a screening threshold as directional and the FPS verdict as inconclusive. When the plan supplies a threshold, results below it do not establish a measurable FPS improvement or regression.
 
 Distinguish end-to-end performance from isolated CPU or GPU improvements. Do not conclude that an optimization is ineffective merely because it produces no measurable FPS improvement.
 
@@ -39,7 +39,7 @@ Write concise, technically useful English comments containing:
 1. A short conclusion.
 2. Hardware, macOS version, execution backend and relevant graphics settings.
 3. Baseline and candidate commit hashes.
-4. Measurement methodology, including scene, duration, ABBA order and calibrated noise threshold.
+4. Measurement methodology, including scene, duration, ABBA order and the screening threshold if supplied.
 5. Individual run results.
 6. Aggregate performance comparison, including FPS, frame time, GPU time and relevant pacing metrics.
 7. Relevant stability findings and limitations.

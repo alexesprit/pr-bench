@@ -15,6 +15,10 @@ Read [README.md](README.md) for the installed CLI and prerequisites, [PREPARE.md
 - Keep test writes away from active Wine prefixes, game saves, shared shader caches, and existing benchmark state. Preserve historical results and research artifacts.
 - Keep personal paths, private tools, local presets, proprietary binaries, and raw research data out of source, fixtures, and examples. Verify license and attribution requirements before adding third-party material.
 
+## Documentation
+
+- Describe the repository's current behavior, requirements, and workflows. Keep dated run results, past calibration details, incident investigations, and change history with the corresponding research artifacts or Git history. Document version differences when they affect a supported workflow, and identify the versions or state formats involved.
+
 ## Commits
 
 - Write commit subjects in the imperative mood. For example, use `Validate pipeline readiness evidence`.
