@@ -10,5 +10,3 @@ The preparation agent owns Git integration and workload design. The CLI imports 
 6. Save the YAML under a new name and run `winmac-pr-bench validate FILE`. Confirm the repository and revisions are durable, and return the YAML path, SHAs, workload, flags, dependencies, adaptations and exclusions to the operator. The operator can lock the plan and run it when the benchmark host is idle.
 
 Keep the prep checkout, YAML and machine configuration outside any shareable results bundle. Use trusted source revisions. The operator should review logs and configuration excerpts for private paths and data before sharing results.
-
-Use abstract benchmark scene names in public results and PR comments, such as “urban streaming route,” “indoor lighting route,” or “road streaming route.” Review the complete text before publishing and replace any game-specific location, character, mission, or other identifying scene references. Preserve measured results, technical findings, workload characteristics, and qualifications.
